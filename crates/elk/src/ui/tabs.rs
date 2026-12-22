@@ -13,6 +13,16 @@ use crate::i18n::Lang;
 use crate::shortcuts::{Command, TAB_SHORTCUTS};
 use crate::theme;
 
+/// What the rail tells every tab it draws: which page is selected, which
+/// shortcut fired this frame, and where the clicks are collected.
+struct Rail<'a> {
+    selected: &'a MainTab,
+    shortcut_index: Option<usize>,
+    chosen: &'a Cell<Option<MainTab>>,
+    closed: &'a Cell<Option<MainTab>>,
+    lang: Lang,
+}
+
 /// What one tab shows and which page it opens.
 struct TabItem {
     value: MainTab,
@@ -28,7 +38,9 @@ struct TabItem {
 ///
 /// These are drawn by hand rather than with [`Ui::tabs`](cpui::Ui::tabs) so a
 /// tab can carry an icon, a dirty marker and a close button on a tinted card.
-/// Clicks are applied after the rail is built, so cells stay stable during layout.
+/// [`Ui::reorderable`](cpui::Ui::reorderable) lays them out, so a drag moves a
+/// tab and Alt with an arrow moves the focused one. Clicks are applied after
+/// the rail is built, so cells stay stable during layout.
 pub(super) fn workspace_tabs(
     ui: &mut Ui<'_>,
     main: &mut Main<'_>,
@@ -83,6 +95,15 @@ pub(super) fn workspace_tabs(
     );
     let chosen = Cell::new(None::<MainTab>);
     let closed = Cell::new(None::<MainTab>);
+    let rail = Rail {
+        selected: &selected,
+        shortcut_index,
+        chosen: &chosen,
+        closed: &closed,
+        lang,
+    };
+    // The rail's own order after a drag or an Alt+arrow move.
+    let mut moved = None;
     ui.row()
         .w_fill()
         .h(strip)
@@ -110,24 +131,22 @@ pub(super) fn workspace_tabs(
                 .w_fill()
                 .h(strip)
                 .children(|ui| {
-                    ui.row().h(strip).gap(4.0).items_center().children(|ui| {
-                        for (index, item) in tabs.iter().enumerate() {
-                            ui.key(item.value.clone(), |ui| {
-                                let active = item.value == selected;
-                                let response = tab_button(
-                                    ui,
-                                    item,
-                                    active,
-                                    shortcut_index == Some(index),
-                                    &chosen,
-                                    &closed,
-                                    lang,
-                                );
-                                if active && selection_changed {
-                                    ui.scroll_into_view(&response);
-                                }
+                    ui.row().h(strip).items_center().children(|ui| {
+                        // A drag lifts a tab and its neighbours slide aside; letting go
+                        // reorders `tabs`, which is written back below.
+                        moved = ui
+                            .reorderable(&mut tabs, |item| item.value.clone())
+                            .row()
+                            .gap(4.0)
+                            .show(|ui, item, response| {
+                                ui.key(item.value.clone(), |ui| {
+                                    let active = item.value == *rail.selected;
+                                    tab_button(ui, item, &rail, response);
+                                    if active && selection_changed {
+                                        ui.scroll_into_view(response);
+                                    }
+                                });
                             });
-                        }
                     });
                 });
             ui.row()
@@ -148,6 +167,16 @@ pub(super) fn workspace_tabs(
             }
             chrome::controls(ui, lang);
         });
+    if moved.is_some() {
+        // The rail moved a tab: keep the shell's pages in the order it shows.
+        *main.dashboard_open = tabs.iter().any(|item| item.value == MainTab::Dashboard);
+        main.open_tabs.clear();
+        main.open_tabs
+            .extend(tabs.iter().filter_map(|item| match &item.value {
+                MainTab::Repo(path) => Some(path.clone()),
+                MainTab::Dashboard => None,
+            }));
+    }
     if let Some(tab) = chosen.take() {
         *main.main_tab = tab;
     }
@@ -157,16 +186,17 @@ pub(super) fn workspace_tabs(
 }
 
 /// The active tab reads as a raised surface; the others sit flush in the rail.
-fn tab_button(
-    ui: &mut Ui<'_>,
-    item: &TabItem,
-    active: bool,
-    shortcut: bool,
-    chosen: &Cell<Option<MainTab>>,
-    closed: &Cell<Option<MainTab>>,
-    lang: Lang,
-) -> Response {
+///
+/// `response` is the rail item's own response: the tab answers as one control,
+/// so a press on its body both clicks it and can lift it into a drag. Only the
+/// close button is a control of its own.
+fn tab_button(ui: &mut Ui<'_>, item: &TabItem, rail: &Rail<'_>, response: &Response) {
     let t = ui.theme();
+    let lang = rail.lang;
+    let chosen = rail.chosen;
+    let closed = rail.closed;
+    let active = item.value == *rail.selected;
+    let shortcut = rail.shortcut_index == Some(item.number - 1);
     let TabItem {
         value: tab,
         label,
@@ -189,18 +219,21 @@ fn tab_button(
             Motion::new(0.42)
         },
     );
-    let (_, response) = ui
-        .column()
+    let fill = if response.hovered() {
+        t.secondary.mix(t.surface, selected)
+    } else {
+        t.surface.alpha(selected)
+    };
+    ui.column()
         .h(t.control_height_sm + 4.0)
         .pl(metrics::TAB_PAD_L)
         .pr(metrics::TAB_PAD_R)
         .items_center()
         .justify_center()
         .rounded(t.radius_sm)
-        .bg(t.surface.alpha(selected))
+        .bg(fill)
         .border(1.0, t.border.alpha(selected))
-        .hover(|s| s.bg(t.secondary.mix(t.surface, selected)))
-        .children_with_response(|ui| {
+        .children(|ui| {
             ui.row().gap(5.0).items_center().children(|ui| {
                 let icon_color = t
                     .muted_foreground
@@ -275,5 +308,4 @@ fn tab_button(
     if response.middle_clicked() {
         closed.set(Some(tab));
     }
-    response
 }

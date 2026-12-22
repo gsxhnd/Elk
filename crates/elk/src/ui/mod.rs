@@ -938,6 +938,43 @@ mod interaction {
     }
 
     #[test]
+    fn dragging_a_tab_moves_it_to_the_end_of_the_rail() {
+        let (mut ctx, mut target, mut app) = fresh();
+        let first = app.state.open_tabs[0].clone();
+        assert_eq!(app.state.open_tabs.len(), 3);
+        // The first repository tab, dragged past the last one.
+        drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (400.0, 18.0),
+            (700.0, 18.0),
+        );
+        assert_eq!(
+            app.state.open_tabs.last(),
+            Some(&first),
+            "the dragged tab is now the last one"
+        );
+        assert_eq!(app.state.open_tabs.len(), 3);
+        assert!(app.state.dashboard_open, "the dashboard tab stays open");
+        assert_eq!(
+            app.state.main_tab,
+            super::MainTab::Dashboard,
+            "a drag does not select the tab"
+        );
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it_without_moving_it() {
+        let (mut ctx, mut target, mut app) = fresh();
+        let second = app.state.open_tabs[1].clone();
+        // The second repository tab in the rail.
+        click(&mut ctx, &mut target, &mut app, (480.0, 18.0));
+        assert_eq!(app.state.main_tab, super::MainTab::Repo(second));
+        assert_eq!(app.state.open_tabs.len(), 3);
+    }
+
+    #[test]
     fn dragging_a_repository_onto_another_category_moves_it() {
         let (mut ctx, mut target, mut app) = fresh();
         // elk-ui sits under 个人; the lower half of 公司 appends into that category.

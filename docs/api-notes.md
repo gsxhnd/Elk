@@ -159,3 +159,9 @@
   但中键点按钮会同时让容器 `middle_clicked()` 为真，二者都上报时以「关闭」为准即可。
 - 自绘控件放在 `.drag_window()` 行里是安全的：容器与按钮都自动进 `title_bar_widgets`，
   按下它们不会拖窗口。
+- 2026-12-22 标签栏改用 `ui.reorderable(&mut tabs, |item| item.value.clone()).row().gap(4).show(..)`：
+  拖拽抬起标签、邻居让位、松手改 `tabs` 顺序，Alt+方向键移动聚焦的那一个，Esc 取消。
+  **标签主体不能再用 `children_with_response`**：`drag_source` 只在按下那帧 `ctx.active == Some(条目 id)`
+  时才起拖，内层容器一旦成为 active 就永远拖不动。点击 / 中键 / 悬停都改用 `show` 给的条目 `Response`
+  （悬停底色自己算，不再用 `.hover(..)`），只有关闭按钮是自己的控件。
+  顺序只在内存里（`open_tabs` + `dashboard_open`），`moved` 为 `Some` 的那帧写回。
