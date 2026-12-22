@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/elk_core", "crates/elk"]
+
+[workspace.package]
+# ADR 0006: 不预设版本号；发布时再定（占位 0.0.0）
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+elk_core = { path = "crates/elk_core" }
+cpui = "0.4.3"
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+notify = "9"
+ignore = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+libc = "0.2"

@@ -1,0 +1,32 @@
+[package]
+name = "elk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Elk - multi-repo git workbench"
+default-run = "elk"
+
+[[bin]]
+name = "elk"
+path = "src/main.rs"
+
+[dependencies]
+elk_core = { workspace = true }
+cpui = { workspace = true }
+cpui-icons = "0.4.3"
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5"
+objc2-app-kit = { version = "0.2.2", features = [
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+] }
+objc2-foundation = { version = "0.2.2", features = ["NSString"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

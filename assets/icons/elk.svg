@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Elk">
+  <!--
+    Elk logo: a red-deer antler whose forks double as a git branch graph.
+    Fork points are commit nodes. Flat geometric strokes; scales 16px-512px.
+    Source file: edit colors here.
+  -->
+  <g fill="none" stroke="#1F5F4A" stroke-width="30" stroke-linecap="round" stroke-linejoin="round">
+    <!-- main beam: stem rising from the base -->
+    <path d="M 170 452 C 170 372 196 330 236 296" />
+    <!-- forward tine, lower fork -->
+    <path d="M 236 296 C 214 250 200 216 190 158" />
+    <!-- beam continues up-right to the crown fork -->
+    <path d="M 236 296 C 282 258 310 232 338 190" />
+    <!-- crown tines -->
+    <path d="M 338 190 C 332 150 330 118 332 84" />
+    <path d="M 338 190 C 372 172 398 158 430 150" />
+  </g>
+  <!-- commit nodes at the forks -->
+  <g fill="#D9A441">
+    <circle cx="236" cy="296" r="30" />
+    <circle cx="338" cy="190" r="26" />
+    <circle cx="190" cy="158" r="18" />
+  </g>
+</svg>
