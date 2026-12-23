@@ -37,13 +37,10 @@ impl SnapshotCache {
     }
 
     pub fn save(&self, snapshots: &HashMap<PathBuf, RepoSnapshot>) -> Result<(), CacheError> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let file = SnapshotCacheFile {
             snapshots: snapshots.clone(),
         };
-        std::fs::write(&self.path, serde_json::to_vec(&file)?)?;
+        crate::config::write_atomic(&self.path, &serde_json::to_vec(&file)?)?;
         Ok(())
     }
 }

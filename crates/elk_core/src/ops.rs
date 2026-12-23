@@ -27,6 +27,7 @@ fn pathspec_args(cli: &GitCli, args: &mut Vec<String>, paths: &[PathBuf]) -> Opt
         args.push("--pathspec-file-nul".to_string());
         let mut data = String::new();
         for path in paths {
+            data.push_str(":(literal)");
             data.push_str(&path.to_string_lossy());
             data.push('\0');
         }
@@ -34,7 +35,7 @@ fn pathspec_args(cli: &GitCli, args: &mut Vec<String>, paths: &[PathBuf]) -> Opt
     } else {
         args.push("--".to_string());
         for path in paths {
-            args.push(path.to_string_lossy().to_string());
+            args.push(format!(":(literal){}", path.to_string_lossy()));
         }
         None
     }
@@ -98,24 +99,65 @@ pub fn discard_untracked(cli: &GitCli, repo: &Path, paths: &[PathBuf]) -> GitCom
     build(repo, args, stdin)
 }
 
+/// Move untracked paths to the system trash. Returns the first error.
+pub fn trash_untracked(repo: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let repository = crate::read::open_repo(repo).map_err(|err| err.to_string())?;
+    let workdir = repository
+        .workdir()
+        .ok_or_else(|| "repository has no worktree".to_owned())?;
+    for path in paths {
+        if !path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+            || repository.status_file(path).ok() != Some(git2::Status::WT_NEW)
+        {
+            return Err(format!("{} is no longer an untracked file", path.display()));
+        }
+        let abs = workdir.join(path);
+        crate::trash::move_to_trash(&abs).map_err(|err| format!("{}: {err}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// True when the worktree file still contains conflict markers.
+pub fn has_conflict_markers(repo: &Path, rel: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(repo.join(rel)) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.starts_with("<<<<<<<")
+            || line.starts_with(">>>>>>>")
+            || line.starts_with("|||||||")
+            || line == "======="
+    })
+}
+
 /// `git commit -F -` (message via stdin, hooks run normally).
 /// With `amend` and an empty message: `--amend --no-edit`.
 pub fn commit(repo: &Path, message: &str, amend: bool) -> GitCommand {
+    commit_with(repo, message, amend, false)
+}
+
+/// Commit, optionally amending and adding a Signed-off-by trailer.
+pub fn commit_with(repo: &Path, message: &str, amend: bool, signoff: bool) -> GitCommand {
     let message = message.trim();
     if amend && message.is_empty() {
-        return build(
-            repo,
-            vec![
-                "commit".to_string(),
-                "--amend".to_string(),
-                "--no-edit".to_string(),
-            ],
-            None,
-        );
+        let mut args = vec![
+            "commit".to_string(),
+            "--amend".to_string(),
+            "--no-edit".to_string(),
+        ];
+        if signoff {
+            args.push("--signoff".to_string());
+        }
+        return build(repo, args, None);
     }
     let mut args = vec!["commit".to_string()];
     if amend {
         args.push("--amend".to_string());
+    }
+    if signoff {
+        args.push("--signoff".to_string());
     }
     args.push("-F".to_string());
     args.push("-".to_string());
@@ -348,10 +390,10 @@ pub fn checkout_side(repo: &Path, side: OursOrTheirs, paths: &[PathBuf]) -> GitC
             OursOrTheirs::Theirs => "--theirs",
         }
         .to_string(),
+        "--".to_string(),
     ];
-    args.push("--".to_string());
     for path in paths {
-        args.push(path.to_string_lossy().to_string());
+        args.push(format!(":(literal){}", path.to_string_lossy()));
     }
     build(repo, args, None)
 }
@@ -468,6 +510,76 @@ pub fn submodule_update(repo: &Path) -> GitCommand {
     )
 }
 
+/// `git cherry-pick <oid>`.
+pub fn cherry_pick(repo: &Path, oid: &str) -> GitCommand {
+    build(repo, vec!["cherry-pick".to_string(), oid.to_string()], None)
+}
+
+/// `git revert --no-edit <oid>`.
+pub fn revert_commit(repo: &Path, oid: &str) -> GitCommand {
+    build(
+        repo,
+        vec![
+            "revert".to_string(),
+            "--no-edit".to_string(),
+            oid.to_string(),
+        ],
+        None,
+    )
+}
+
+/// `git clone <url> <dest>`. `cwd` is the destination's parent.
+pub fn clone_repo(url: &str, dest: &Path) -> GitCommand {
+    let cwd = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    GitCommand {
+        args: vec![
+            "clone".to_string(),
+            "--".to_string(),
+            url.to_string(),
+            dest.file_name()
+                .unwrap_or(dest.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        cwd,
+        stdin_data: None,
+        read_only: false,
+    }
+}
+
+/// `git init`.
+pub fn init_repo(repo: &Path) -> GitCommand {
+    build(repo, vec!["init".to_string()], None)
+}
+
+/// `git reset --soft|--mixed|--hard <oid>`.
+pub fn reset(repo: &Path, oid: &str, mode: &str) -> GitCommand {
+    let flag = match mode {
+        "soft" => "--soft",
+        "hard" => "--hard",
+        _ => "--mixed",
+    };
+    build(
+        repo,
+        vec!["reset".to_string(), flag.to_string(), oid.to_string()],
+        None,
+    )
+}
+
+/// Local branch name for a remote-tracking ref: `origin/feature/login` →
+/// `feature/login`.
+pub fn local_name_from_remote(remote_branch: &str) -> String {
+    remote_branch
+        .split_once('/')
+        .map(|(_, rest)| rest.to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| remote_branch.to_string())
+}
+
 /// `git rebase -i <onto>` command text handed to the terminal.
 pub fn interactive_rebase_command(onto: &str) -> String {
     format!("git rebase -i {onto}")
@@ -492,18 +604,19 @@ pub fn interactive_rebase_todo(commits: &[crate::model::CommitEntry]) -> String 
 pub fn gitignore_add(repo: &Path, pattern: &str) -> std::io::Result<()> {
     use std::io::Write;
     let file = repo.join(".gitignore");
-    let mut content = std::fs::read_to_string(&file).unwrap_or_default();
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content.push_str(pattern.trim());
-    content.push('\n');
-    let mut f = std::fs::OpenOptions::new()
+    let mut suffix = match std::fs::read(&file) {
+        Ok(bytes) if !bytes.is_empty() && !bytes.ends_with(b"\n") => String::from("\n"),
+        Ok(_) => String::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    suffix.push_str(pattern);
+    suffix.push('\n');
+    std::fs::OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
-        .open(file)?;
-    f.write_all(content.as_bytes())
+        .append(true)
+        .open(file)?
+        .write_all(suffix.as_bytes())
 }
 /// Pre-flight before a batch pull (docs/plan/03 "前置检查"): refuse dirty
 /// worktrees and mid-operation states instead of forcing the pull through.
@@ -542,7 +655,7 @@ mod tests {
     #[test]
     fn stage_uses_inline_paths_when_few() {
         let cmd = stage(&cli(), Path::new("/r"), &[PathBuf::from("a.txt")]);
-        assert_eq!(cmd.args, vec!["add", "--", "a.txt"]);
+        assert_eq!(cmd.args, vec!["add", "--", ":(literal)a.txt"]);
         assert!(cmd.stdin_data.is_none());
     }
 

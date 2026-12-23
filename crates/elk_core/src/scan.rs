@@ -48,6 +48,8 @@ struct QueueState {
     pending: HashMap<PathBuf, ScanLevel>,
     /// Running scans; `Some(level)` means "re-scan once with this level after".
     running: HashMap<PathBuf, Option<ScanLevel>>,
+    concurrency: usize,
+    workers: usize,
 }
 
 struct Shared {
@@ -72,20 +74,30 @@ impl Scanner {
                 priority: VecDeque::new(),
                 pending: HashMap::new(),
                 running: HashMap::new(),
+                concurrency: 0,
+                workers: 0,
             }),
             cond: Condvar::new(),
             tx,
             shutdown: AtomicBool::new(false),
         });
-        let workers = concurrency.clamp(1, 64);
-        for i in 0..workers {
-            let shared = shared.clone();
+        let scanner = Scanner { shared };
+        scanner.set_concurrency(concurrency);
+        scanner
+    }
+
+    pub fn set_concurrency(&self, concurrency: usize) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.concurrency = concurrency.clamp(1, 64);
+        while state.workers < state.concurrency {
+            let shared = self.shared.clone();
             std::thread::Builder::new()
-                .name(format!("elk-scan-{i}"))
+                .name(format!("elk-scan-{}", state.workers))
                 .spawn(move || worker_loop(shared))
                 .expect("spawn scan worker");
+            state.workers += 1;
         }
-        Scanner { shared }
+        self.shared.cond.notify_all();
     }
 
     /// Sensible default pool size for this machine.
@@ -111,6 +123,12 @@ impl Scanner {
         }
         if let Some(existing) = state.pending.get_mut(&path) {
             *existing = merge_level(*existing, level);
+            if priority
+                && let Some(at) = state.normal.iter().position(|job| job.path == path)
+                && let Some(job) = state.normal.remove(at)
+            {
+                state.priority.push_back(job);
+            }
             return;
         }
         state.pending.insert(path.clone(), level);
@@ -142,13 +160,17 @@ fn worker_loop(shared: Arc<Shared>) {
                 if shared.shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                let job = state
-                    .priority
-                    .pop_front()
-                    .or_else(|| state.normal.pop_front());
+                let job = if state.running.len() < state.concurrency {
+                    state
+                        .priority
+                        .pop_front()
+                        .or_else(|| state.normal.pop_front())
+                } else {
+                    None
+                };
                 match job {
-                    Some(job) => {
-                        state.pending.remove(&job.path);
+                    Some(mut job) => {
+                        job.level = state.pending.remove(&job.path).unwrap_or(job.level);
                         state.running.insert(job.path.clone(), None);
                         break job;
                     }
@@ -197,6 +219,7 @@ fn worker_loop(shared: Arc<Shared>) {
                 level: merged,
             });
         }
+        shared.cond.notify_all();
     }
 }
 
@@ -227,6 +250,32 @@ mod tests {
         ));
         assert!(matches!(
             rx.recv_timeout(wait),
+            Ok(ScanEvent::Status { result: Ok(_), .. })
+        ));
+    }
+
+    #[test]
+    fn upgrading_a_queued_light_scan_still_delivers_the_file_status() {
+        let directory = tempfile::tempdir().unwrap();
+        git2::Repository::init(directory.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let scanner = Scanner::new(1, tx);
+        scanner.request(directory.path().to_path_buf(), ScanLevel::Light, false);
+        scanner.request(directory.path().to_path_buf(), ScanLevel::Full, true);
+
+        let wait = Duration::from_secs(5);
+        assert!(matches!(
+            rx.recv_timeout(wait),
+            Ok(ScanEvent::Snapshot { result: Ok(_), .. })
+        ));
+        let next = rx.recv_timeout(wait);
+        let status = if matches!(next, Ok(ScanEvent::Snapshot { .. })) {
+            rx.recv_timeout(wait)
+        } else {
+            next
+        };
+        assert!(matches!(
+            status,
             Ok(ScanEvent::Status { result: Ok(_), .. })
         ));
     }

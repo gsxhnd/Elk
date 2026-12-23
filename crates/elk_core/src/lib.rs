@@ -17,6 +17,7 @@ pub mod ops;
 pub mod read;
 pub mod scan;
 pub mod task;
+pub mod trash;
 pub mod watch;
 
 pub use model::*;

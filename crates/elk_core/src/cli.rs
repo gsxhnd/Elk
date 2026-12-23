@@ -141,12 +141,6 @@ impl GitCli {
         }
 
         let mut child = command.spawn()?;
-        if let Some(data) = &cmd.stdin_data {
-            let mut stdin = child.stdin.take().expect("stdin piped");
-            stdin.write_all(data.as_bytes())?;
-            drop(stdin);
-        }
-
         let finished = Arc::new(AtomicBool::new(false));
         cancel.install(killer_for(&child, finished.clone()));
 
@@ -187,6 +181,10 @@ impl GitCli {
         });
         drop(tx);
 
+        let input_result = match (child.stdin.take(), cmd.stdin_data.as_ref()) {
+            (Some(mut stdin), Some(data)) => stdin.write_all(data.as_bytes()),
+            _ => Ok(()),
+        };
         let mut stdout_all = String::new();
         let mut stderr_all = String::new();
         for line in rx {
@@ -207,7 +205,7 @@ impl GitCli {
         let status = child.wait()?;
         finished.store(true, Ordering::SeqCst);
 
-        if cancel.is_canceled() {
+        if !status.success() && cancel.is_canceled() {
             return Err(GitCliError::Canceled);
         }
         let code = status.code().unwrap_or(-1);
@@ -217,6 +215,7 @@ impl GitCli {
                 stderr: stderr_all,
             });
         }
+        input_result?;
         Ok(CommandResult {
             code,
             stdout: stdout_all,
@@ -309,9 +308,8 @@ impl CancelToken {
     }
 
     fn install(&self, killer: Box<dyn FnOnce() + Send>) {
-        let already_canceled = self.0.canceled.load(Ordering::SeqCst);
         let mut slot = self.0.killer.lock().unwrap();
-        if already_canceled {
+        if self.is_canceled() {
             drop(slot);
             killer();
         } else {

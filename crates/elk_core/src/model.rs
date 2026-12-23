@@ -376,6 +376,12 @@ impl RepoStatus {
 pub struct Workspace {
     pub name: String,
     pub repos: Vec<PathBuf>,
+    /// Persisted category icon name; empty keeps the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// Persisted category color as `#RRGGBB`; empty keeps the default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
 }
 
 /// Kind of write operation run through the git CLI. The same kind can be
@@ -386,6 +392,10 @@ pub enum TaskKind {
     Pull,
     Push {
         set_upstream: bool,
+    },
+    PushCommit {
+        reference: String,
+        oid: String,
     },
     /// Stage the given paths (empty = stage everything).
     Stage {
@@ -404,6 +414,10 @@ pub enum TaskKind {
         amend: bool,
         /// Push right after a successful commit (one subtask, ordered).
         push: bool,
+        #[serde(default)]
+        signoff: bool,
+        #[serde(default)]
+        branch: Option<String>,
     },
     /// Checkout `name`; when `create_from` is set, create it from that start
     /// point (empty = HEAD) if it does not exist yet (batch "same branch
@@ -411,6 +425,12 @@ pub enum TaskKind {
     SwitchBranch {
         name: String,
         create_from: Option<String>,
+    },
+    /// Create `name` from `start` (empty = HEAD) and check it out. Fails when
+    /// the branch already exists.
+    CreateBranch {
+        name: String,
+        start: String,
     },
     RenameBranch {
         old: String,
@@ -433,6 +453,8 @@ pub enum TaskKind {
     CreateTag {
         name: String,
         message: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
     },
     DeleteTag {
         name: String,
@@ -485,6 +507,24 @@ pub enum TaskKind {
     },
     WorktreePrune,
     SubmoduleUpdate,
+    CherryPick {
+        oid: String,
+    },
+    Revert {
+        oid: String,
+    },
+    /// Clone `url` into `dest`. The subtask path is `dest`.
+    Clone {
+        url: String,
+        dest: PathBuf,
+    },
+    /// `git init` in the subtask path.
+    InitRepo,
+    Reset {
+        oid: String,
+        /// `soft` | `mixed` | `hard`
+        mode: String,
+    },
 }
 
 impl TaskKind {
@@ -493,12 +533,13 @@ impl TaskKind {
         match self {
             TaskKind::Fetch => "task.fetch",
             TaskKind::Pull => "task.pull",
-            TaskKind::Push { .. } => "task.push",
+            TaskKind::Push { .. } | TaskKind::PushCommit { .. } => "task.push",
             TaskKind::Stage { .. } => "task.stage",
             TaskKind::Unstage { .. } => "task.unstage",
             TaskKind::Discard { .. } => "task.discard",
             TaskKind::Commit { .. } => "task.commit",
             TaskKind::SwitchBranch { .. } => "task.switch_branch",
+            TaskKind::CreateBranch { .. } => "task.create_branch",
             TaskKind::RenameBranch { .. } => "task.rename_branch",
             TaskKind::DeleteBranch { .. } => "task.delete_branch",
             TaskKind::Merge { .. } => "task.merge",
@@ -522,6 +563,11 @@ impl TaskKind {
             TaskKind::WorktreeRemove { .. } => "task.worktree_remove",
             TaskKind::WorktreePrune => "task.worktree_prune",
             TaskKind::SubmoduleUpdate => "task.submodule_update",
+            TaskKind::CherryPick { .. } => "task.cherry_pick",
+            TaskKind::Revert { .. } => "task.revert",
+            TaskKind::Clone { .. } => "task.clone",
+            TaskKind::InitRepo => "task.init",
+            TaskKind::Reset { .. } => "task.reset",
         }
     }
 }
@@ -531,6 +577,8 @@ impl TaskKind {
 pub enum TaskState {
     Queued,
     Running,
+    /// Cancel requested; the git process has not exited yet.
+    Canceling,
     Success,
     Failed(String),
     /// Skipped by a pre-flight check, with the reason.
@@ -540,8 +588,19 @@ pub enum TaskState {
 
 impl TaskState {
     pub fn is_finished(&self) -> bool {
-        !matches!(self, TaskState::Queued | TaskState::Running)
+        !matches!(
+            self,
+            TaskState::Queued | TaskState::Running | TaskState::Canceling
+        )
     }
+}
+
+/// One independently retryable step of a composite operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub key: String,
+    pub state: TaskState,
+    pub detail: String,
 }
 
 /// One subtask: an operation on a single repository.
@@ -551,6 +610,9 @@ pub struct SubTask {
     pub state: TaskState,
     /// Captured command output lines for the expandable log view.
     pub log: Vec<String>,
+    /// Steps of a composite operation (commit then push). Empty for simple tasks.
+    #[serde(default)]
+    pub steps: Vec<TaskStep>,
 }
 
 /// A (batch) task: one operation applied to a list of repositories.
@@ -570,18 +632,21 @@ impl Task {
         let mut canceled = 0usize;
         let mut running = 0usize;
         let mut queued = 0usize;
+        let mut canceling = 0usize;
+        let mut success = 0usize;
         for sub in &self.subtasks {
             match &sub.state {
                 TaskState::Queued => queued += 1,
                 TaskState::Running => running += 1,
-                TaskState::Success => {}
+                TaskState::Canceling => canceling += 1,
+                TaskState::Success => success += 1,
                 TaskState::Failed(_) => failed += 1,
                 TaskState::Skipped(_) => skipped += 1,
                 TaskState::Canceled => canceled += 1,
             }
         }
-        if running > 0 || queued > 0 {
-            return if running > 0 {
+        if running > 0 || canceling > 0 || queued > 0 {
+            return if running > 0 || canceling > 0 {
                 TaskState::Running
             } else {
                 TaskState::Queued
@@ -592,6 +657,12 @@ impl Task {
         }
         if failed > 0 {
             return TaskState::Failed(format!("{failed} failed"));
+        }
+        if canceled > 0 && success + skipped < self.subtasks.len() {
+            return TaskState::Canceled;
+        }
+        if canceled > 0 {
+            return TaskState::Failed(format!("{canceled} canceled"));
         }
         if skipped == self.subtasks.len() {
             return TaskState::Skipped("all skipped".to_string());
@@ -604,7 +675,7 @@ impl Task {
         for sub in &self.subtasks {
             match &sub.state {
                 TaskState::Queued => counts.queued += 1,
-                TaskState::Running => counts.running += 1,
+                TaskState::Running | TaskState::Canceling => counts.running += 1,
                 TaskState::Success => counts.success += 1,
                 TaskState::Failed(_) => counts.failed += 1,
                 TaskState::Skipped(_) => counts.skipped += 1,

@@ -223,6 +223,8 @@ fn cancel_kills_running_commit_hook() {
             message: "should be canceled".to_string(),
             amend: false,
             push: false,
+            signoff: false,
+            branch: None,
         },
         vec![repo.clone()],
     );
@@ -302,6 +304,7 @@ fn batch_tag_and_reference_ops() {
         TaskKind::CreateTag {
             name: "v1.0".to_string(),
             message: Some("release 1.0".to_string()),
+            target: None,
         },
         vec![a.clone(), b.clone()],
     );
@@ -416,4 +419,120 @@ fn per_repo_writes_are_serialized() {
     wait_finished(&queue, id2, Duration::from_secs(15));
     let status = read::full_status(&repo).unwrap();
     assert_eq!(status.staged.len(), 1);
+}
+
+#[test]
+fn commit_on_new_branch_does_not_advance_the_original_branch() {
+    let fixture = Fixture::new();
+    let repo = common::clean_repo(&fixture, "commit-on-branch");
+    let original = fixture.git_in(&repo, &["rev-parse", "main"]);
+    fixture.write(&repo, "new.txt", "work\n");
+    fixture.git_in(&repo, &["add", "new.txt"]);
+
+    let (queue, _rx) = collect_queue(2);
+    let task = queue.submit(
+        TaskKind::Commit {
+            message: "New work".into(),
+            amend: false,
+            push: false,
+            signoff: false,
+            branch: Some("feature/new-work".into()),
+        },
+        vec![repo.clone()],
+    );
+    assert_eq!(
+        wait_finished(&queue, task, Duration::from_secs(5)).state(),
+        TaskState::Success
+    );
+    assert_eq!(fixture.git_in(&repo, &["rev-parse", "main"]), original);
+    assert_eq!(
+        fixture.git_in(&repo, &["branch", "--show-current"]).trim(),
+        "feature/new-work"
+    );
+    assert_eq!(
+        fixture.git_in(&repo, &["log", "-1", "--format=%s"]).trim(),
+        "New work"
+    );
+}
+
+#[test]
+fn failed_push_retries_only_the_original_commit_without_committing_staged_changes() {
+    let fixture = Fixture::new();
+    let repo = common::clean_repo(&fixture, "commit-push");
+    fixture.write(&repo, "first.txt", "first\n");
+    fixture.git_in(&repo, &["add", "first.txt"]);
+    let (queue, _rx) = collect_queue(1);
+    let task = queue.submit(
+        TaskKind::Commit {
+            message: "First".into(),
+            amend: false,
+            push: true,
+            signoff: false,
+            branch: None,
+        },
+        vec![repo.clone()],
+    );
+    assert!(matches!(
+        wait_finished(&queue, task, Duration::from_secs(5)).state(),
+        TaskState::Failed(_)
+    ));
+    let committed = fixture.git_in(&repo, &["rev-parse", "HEAD"]);
+    fixture.write(&repo, "later.txt", "later\n");
+    fixture.git_in(&repo, &["add", "later.txt"]);
+    let remote = fixture.init_remote("origin.git");
+    fixture.git_in(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+
+    let retry = queue.retry_failed(task).unwrap();
+    assert_eq!(
+        wait_finished(&queue, retry, Duration::from_secs(5)).state(),
+        TaskState::Success
+    );
+    assert_eq!(fixture.git_in(&repo, &["rev-parse", "HEAD"]), committed);
+    assert_eq!(fixture.git_in(&remote, &["rev-parse", "main"]), committed);
+    assert_eq!(
+        fixture
+            .git_in(&repo, &["diff", "--cached", "--name-only"])
+            .trim(),
+        "later.txt"
+    );
+
+    fixture.git_in(&repo, &["switch", "-c", "unrelated"]);
+    let retry = queue.retry_failed(task).unwrap();
+    assert!(matches!(
+        wait_finished(&queue, retry, Duration::from_secs(5)).state(),
+        TaskState::Skipped(_)
+    ));
+}
+
+#[test]
+fn reconfiguring_workers_keeps_queued_work_and_task_history() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo("reconfigure");
+    let (queue, _rx) = collect_queue(1);
+    fixture.write(&repo, "a.txt", "first\n");
+    fixture.write(&repo, "b.txt", "second\n");
+    let first = queue.submit(
+        TaskKind::Stage {
+            paths: vec!["a.txt".into()],
+        },
+        vec![repo.clone()],
+    );
+    let second = queue.submit(
+        TaskKind::Stage {
+            paths: vec!["b.txt".into()],
+        },
+        vec![repo.clone(), repo.clone()],
+    );
+    queue.reconfigure(Some(cli()), 3);
+    assert_eq!(
+        wait_finished(&queue, first, Duration::from_secs(5)).state(),
+        TaskState::Success
+    );
+    let finished = wait_finished(&queue, second, Duration::from_secs(5));
+    assert_eq!(finished.state(), TaskState::Success);
+    assert_eq!(finished.subtasks.len(), 1);
+    assert_eq!(read::full_status(&repo).unwrap().staged.len(), 2);
 }

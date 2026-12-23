@@ -212,3 +212,26 @@ fn compare_refs_reports_ahead_behind_and_files() {
     assert_eq!((cmp.ahead, cmp.behind), (0, 0));
     assert!(cmp.files.is_empty());
 }
+
+#[test]
+fn file_history_pages_stay_on_the_requested_branch() {
+    let fixture = Fixture::new();
+    let repo = fixture.init_repo("file-history");
+    fixture.write(&repo, "file.txt", "initial\n");
+    fixture.commit(&repo, "initial");
+    fixture.git_in(&repo, &["switch", "-c", "feature"]);
+    fixture.write(&repo, "file.txt", "feature\n");
+    fixture.commit(&repo, "feature file");
+    fixture.write(&repo, "other.txt", "unrelated\n");
+    fixture.commit(&repo, "unrelated file");
+    fixture.git_in(&repo, &["switch", "main"]);
+    fixture.write(&repo, "file.txt", "main\n");
+    fixture.commit(&repo, "main file");
+
+    let page =
+        read::file_history_page(&repo, "feature", std::path::Path::new("file.txt"), 0, 1).unwrap();
+    assert_eq!(page[0].summary, "feature file");
+    let next =
+        read::file_history_page(&repo, "feature", std::path::Path::new("file.txt"), 1, 1).unwrap();
+    assert_eq!(next[0].summary, "initial");
+}

@@ -4,6 +4,7 @@
 //! `git2::Repository` is not `Send`: every call opens its own repository and
 //! drops it before returning, so results can cross threads freely.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -153,12 +154,53 @@ pub struct FileDiff {
     pub additions: usize,
     pub deletions: usize,
     pub binary: bool,
+    /// Set when the file is larger than the automatic diff threshold.
+    pub too_large: bool,
 }
+
+impl FileDiff {
+    fn empty() -> Self {
+        FileDiff {
+            text: String::new(),
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            too_large: false,
+        }
+    }
+}
+
+/// Files larger than this are not diffed until the user asks.
+pub const DIFF_SIZE_LIMIT: u64 = 1_048_576;
 
 /// Generate the unified diff for one file.
 pub fn diff_file(path: &Path, rel_path: &Path, side: DiffSide) -> Result<FileDiff, RepoError> {
+    diff_file_limited(path, rel_path, side, false)
+}
+
+/// Like [`diff_file`], but `force` skips the 1 MB size gate (still capped at 8 MB).
+pub fn diff_file_limited(
+    path: &Path,
+    rel_path: &Path,
+    side: DiffSide,
+    force: bool,
+) -> Result<FileDiff, RepoError> {
+    let abs = path.join(rel_path);
+    if let Ok(meta) = std::fs::symlink_metadata(&abs) {
+        let limit = if force {
+            8 * 1_048_576
+        } else {
+            DIFF_SIZE_LIMIT
+        };
+        if meta.is_file() && meta.len() > limit {
+            return Ok(FileDiff {
+                too_large: true,
+                ..FileDiff::empty()
+            });
+        }
+    }
     if side == DiffSide::Untracked {
-        return untracked_diff(path, rel_path);
+        return untracked_diff(path, rel_path, force);
     }
     let repo = open_repo(path)?;
     let mut opts = DiffOptions::new();
@@ -192,12 +234,7 @@ fn patch_for_path(
         }
     }
     let Some(idx) = idx else {
-        return Ok(FileDiff {
-            text: String::new(),
-            additions: 0,
-            deletions: 0,
-            binary: false,
-        });
+        return Ok(FileDiff::empty());
     };
 
     let binary = diff
@@ -206,10 +243,8 @@ fn patch_for_path(
         .unwrap_or(false);
     if binary {
         return Ok(FileDiff {
-            text: String::new(),
-            additions: 0,
-            deletions: 0,
             binary: true,
+            ..FileDiff::empty()
         });
     }
 
@@ -221,26 +256,68 @@ fn patch_for_path(
         })?;
     let (_, additions, deletions) = patch.line_stats().map_err(|e| RepoError::git(path, e))?;
     let buf = patch.to_buf().map_err(|e| RepoError::git(path, e))?;
+    if buf.len() > 8 * DIFF_SIZE_LIMIT as usize {
+        return Ok(FileDiff {
+            too_large: true,
+            ..FileDiff::empty()
+        });
+    }
     Ok(FileDiff {
         text: buf.as_str().unwrap_or("").to_string(),
         additions,
         deletions,
         binary: false,
+        too_large: false,
     })
 }
 
-fn untracked_diff(root: &Path, rel_path: &Path) -> Result<FileDiff, RepoError> {
+fn untracked_diff(root: &Path, rel_path: &Path, force: bool) -> Result<FileDiff, RepoError> {
     let abs = root.join(rel_path);
-    let bytes = std::fs::read(&abs).map_err(|source| RepoError::Io {
+    let meta = std::fs::symlink_metadata(&abs).map_err(|source| RepoError::Io {
         path: abs.clone(),
         source,
     })?;
+    let limit = if force {
+        8 * 1_048_576
+    } else {
+        DIFF_SIZE_LIMIT
+    };
+    if meta.len() > limit {
+        return Ok(FileDiff {
+            too_large: true,
+            ..FileDiff::empty()
+        });
+    }
+    let mut bytes = Vec::new();
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(&abs).map_err(|source| RepoError::Io {
+            path: abs.clone(),
+            source,
+        })?;
+        bytes.extend_from_slice(target.as_os_str().as_encoded_bytes());
+    } else if meta.is_file() {
+        std::fs::File::open(&abs)
+            .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+            .map_err(|source| RepoError::Io {
+                path: abs.clone(),
+                source,
+            })?;
+        if bytes.len() as u64 > limit {
+            return Ok(FileDiff {
+                too_large: true,
+                ..FileDiff::empty()
+            });
+        }
+    } else {
+        return Ok(FileDiff {
+            binary: true,
+            ..FileDiff::empty()
+        });
+    }
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return Ok(FileDiff {
-            text: String::new(),
-            additions: 0,
-            deletions: 0,
             binary: true,
+            ..FileDiff::empty()
         });
     }
     let text = String::from_utf8_lossy(&bytes);
@@ -259,6 +336,7 @@ fn untracked_diff(root: &Path, rel_path: &Path) -> Result<FileDiff, RepoError> {
         text: patch,
         deletions: 0,
         binary: false,
+        too_large: false,
     })
 }
 
@@ -521,9 +599,12 @@ fn decoration_map(
             };
             let Some(name) = name else { continue };
             if let Some(oid) = branch.0.get().target() {
-                map.entry(oid.to_string())
-                    .or_default()
-                    .push(name.to_string());
+                let label = if branch.1 == git2::BranchType::Remote {
+                    format!("remotes:{name}")
+                } else {
+                    format!("heads:{name}")
+                };
+                map.entry(oid.to_string()).or_default().push(label);
             }
         }
     }
@@ -535,7 +616,7 @@ fn decoration_map(
             if let Ok(commit) = reference.peel_to_commit() {
                 map.entry(commit.id().to_string())
                     .or_default()
-                    .push(name.to_string());
+                    .push(format!("tag:{name}"));
             }
         }
     }
@@ -581,6 +662,15 @@ pub fn diff_commit_file(path: &Path, oid: &str, rel_path: &Path) -> Result<FileD
     let commit = repo.find_commit(oid).map_err(|e| RepoError::git(path, e))?;
     let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
     let tree = commit.tree().map_err(|e| RepoError::git(path, e))?;
+    if let Ok(entry) = tree.get_path(rel_path)
+        && let Ok(blob) = repo.find_blob(entry.id())
+        && blob.size() as u64 > DIFF_SIZE_LIMIT
+    {
+        return Ok(FileDiff {
+            too_large: true,
+            ..FileDiff::empty()
+        });
+    }
     let mut opts = DiffOptions::new();
     opts.pathspec(rel_path);
     let diff = repo
@@ -1014,8 +1104,219 @@ fn is_binary(workdir: Option<&Path>, rel: &Path) -> bool {
     let Some(workdir) = workdir else {
         return false;
     };
-    let Ok(bytes) = std::fs::read(workdir.join(rel)) else {
+    let path = workdir.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
-    bytes.iter().take(8192).any(|b| *b == 0)
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if !meta.is_file() {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let n = file.read(&mut buf).unwrap_or(0);
+    buf[..n].contains(&0)
+}
+
+/// Full message of HEAD, for filling the amend editor.
+pub fn last_commit_message(path: &Path) -> Result<String, RepoError> {
+    let repo = open_repo(path)?;
+    let commit = repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(|e| RepoError::git(path, e))?;
+    Ok(commit.message().unwrap_or("").to_string())
+}
+
+/// `user.name <user.email>` from the repository config, if set.
+pub fn identity(path: &Path) -> Result<String, RepoError> {
+    let repo = open_repo(path)?;
+    let config = repo.config().map_err(|e| RepoError::git(path, e))?;
+    let name = config.get_string("user.name").unwrap_or_default();
+    let email = config.get_string("user.email").unwrap_or_default();
+    if name.is_empty() && email.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{name} <{email}>"))
+    }
+}
+
+/// One page of history starting at `tip` (a branch, tag or oid). Empty `tip`
+/// walks every ref, matching [`history_page`].
+pub fn history_from(
+    path: &Path,
+    tip: &str,
+    skip: usize,
+    limit: usize,
+) -> Result<Vec<CommitEntry>, RepoError> {
+    if tip.trim().is_empty() {
+        return history_page(path, skip, limit);
+    }
+    let repo = open_repo(path)?;
+    let decorations = decoration_map(&repo, path)?;
+    let mut walk = repo.revwalk().map_err(|e| RepoError::git(path, e))?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .map_err(|e| RepoError::git(path, e))?;
+    let object = repo
+        .revparse_single(tip)
+        .map_err(|e| RepoError::git(path, e))?;
+    walk.push(object.id())
+        .map_err(|e| RepoError::git(path, e))?;
+    let mut entries = Vec::with_capacity(limit);
+    for oid in walk.skip(skip).take(limit).flatten() {
+        let Ok(commit) = repo.find_commit(oid) else {
+            continue;
+        };
+        let time = commit.time();
+        let refs = decorations
+            .get(&oid.to_string())
+            .cloned()
+            .unwrap_or_default();
+        entries.push(CommitEntry {
+            oid: oid.to_string(),
+            summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
+            author: commit.author().name().unwrap_or("").to_string(),
+            time: SystemTime::UNIX_EPOCH + Duration::from_secs(time.seconds().max(0) as u64),
+            parents: commit.parent_ids().map(|p| p.to_string()).collect(),
+            refs,
+        });
+    }
+    Ok(entries)
+}
+
+/// Reflog entries for HEAD, newest first.
+pub fn reflog(path: &Path, limit: usize) -> Result<Vec<CommitEntry>, RepoError> {
+    let repo = open_repo(path)?;
+    let log = repo.reflog("HEAD").map_err(|e| RepoError::git(path, e))?;
+    let mut entries = Vec::new();
+    for (index, entry) in log.iter().enumerate() {
+        if index >= limit {
+            break;
+        }
+        let oid = entry.id_new();
+        let summary = entry.message().ok().flatten().unwrap_or("").to_string();
+        let author = entry.committer().name().unwrap_or("").to_string();
+        let time = entry.committer().when();
+        entries.push(CommitEntry {
+            oid: oid.to_string(),
+            summary,
+            author,
+            time: SystemTime::UNIX_EPOCH + Duration::from_secs(time.seconds().max(0) as u64),
+            parents: Vec::new(),
+            refs: vec![format!("HEAD@{{{index}}}")],
+        });
+    }
+    Ok(entries)
+}
+
+/// Commits that touched `rel`, newest first.
+pub fn file_history(path: &Path, rel: &Path, limit: usize) -> Result<Vec<CommitEntry>, RepoError> {
+    file_history_page(path, "", rel, 0, limit)
+}
+
+pub fn file_history_page(
+    path: &Path,
+    tip: &str,
+    rel: &Path,
+    mut skip: usize,
+    limit: usize,
+) -> Result<Vec<CommitEntry>, RepoError> {
+    let repo = open_repo(path)?;
+    let decorations = decoration_map(&repo, path)?;
+    let mut walk = repo.revwalk().map_err(|e| RepoError::git(path, e))?;
+    walk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
+        .map_err(|e| RepoError::git(path, e))?;
+    if tip.is_empty() {
+        if walk.push_head().is_err() {
+            return Ok(Vec::new());
+        }
+    } else {
+        let commit = repo
+            .revparse_single(tip)
+            .and_then(|object| object.peel_to_commit())
+            .map_err(|err| RepoError::git(path, err))?;
+        walk.push(commit.id())
+            .map_err(|err| RepoError::git(path, err))?;
+    }
+    let mut entries = Vec::new();
+    for oid in walk.flatten() {
+        if entries.len() >= limit {
+            break;
+        }
+        let Ok(commit) = repo.find_commit(oid) else {
+            continue;
+        };
+        let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+        let Ok(tree) = commit.tree() else {
+            continue;
+        };
+        let mut opts = DiffOptions::new();
+        opts.disable_pathspec_match(true).pathspec(rel);
+        let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
+        else {
+            continue;
+        };
+        if diff.deltas().len() == 0 {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let time = commit.time();
+        entries.push(CommitEntry {
+            oid: oid.to_string(),
+            summary: commit.summary().ok().flatten().unwrap_or("").to_string(),
+            author: commit.author().name().unwrap_or("").to_string(),
+            time: SystemTime::UNIX_EPOCH + Duration::from_secs(time.seconds().max(0) as u64),
+            parents: commit.parent_ids().map(|p| p.to_string()).collect(),
+            refs: decorations
+                .get(&oid.to_string())
+                .cloned()
+                .unwrap_or_default(),
+        });
+    }
+    Ok(entries)
+}
+
+/// One blamed line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub oid: String,
+    pub author: String,
+    pub line: String,
+}
+
+/// Blame `rel` at HEAD.
+pub fn blame_file(path: &Path, rel: &Path) -> Result<Vec<BlameLine>, RepoError> {
+    let repo = open_repo(path)?;
+    let blame = repo
+        .blame_file(rel, None)
+        .map_err(|e| RepoError::git(path, e))?;
+    let workdir = repo.workdir().unwrap_or(path);
+    let text = std::fs::read_to_string(workdir.join(rel)).unwrap_or_default();
+    let mut lines = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let hunk = blame.get_line(index + 1);
+        let (oid, author) = hunk
+            .map(|hunk| {
+                (
+                    hunk.final_commit_id().to_string(),
+                    hunk.final_signature()
+                        .and_then(|sig| sig.name().ok().map(str::to_string))
+                        .unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default();
+        lines.push(BlameLine {
+            oid,
+            author,
+            line: line.to_string(),
+        });
+    }
+    Ok(lines)
 }

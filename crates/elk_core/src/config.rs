@@ -187,6 +187,7 @@ pub struct UiState {
     pub open_tabs: Vec<PathBuf>,
     /// Active tab; None = dashboard.
     pub active_tab: Option<PathBuf>,
+    pub dashboard_open: bool,
     /// Last selected repos on the dashboard.
     pub selection: Vec<PathBuf>,
     /// Repositories pinned to the top of the dashboard.
@@ -194,6 +195,34 @@ pub struct UiState {
     pub task_panel_open: bool,
     /// "bottom" | "right" (docs/plan/04 任务面板可拖到右侧).
     pub task_panel_dock: String,
+    /// Per-repository commit message drafts, keyed by repository path.
+    #[serde(default)]
+    pub commit_drafts: BTreeMap<String, CommitDraft>,
+    /// Closed tabs, most recently closed last, for reopen.
+    #[serde(default)]
+    pub closed_tabs: Vec<PathBuf>,
+    /// Scan depth used when discovering repositories under a folder.
+    #[serde(default = "default_scan_depth")]
+    pub scan_depth: usize,
+    /// Tab rail order: `"dashboard"` or a repository path.
+    #[serde(default)]
+    pub tab_order: Vec<String>,
+    /// Hide repository directory trees in the sidebar.
+    #[serde(default)]
+    pub hide_repo_dirs: bool,
+}
+
+fn default_scan_depth() -> usize {
+    3
+}
+
+/// Unsent commit message for one repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CommitDraft {
+    pub title: String,
+    pub body: String,
+    pub amend: bool,
 }
 
 impl Default for UiState {
@@ -203,10 +232,16 @@ impl Default for UiState {
             window_height: 800.0,
             open_tabs: Vec::new(),
             active_tab: None,
+            dashboard_open: true,
             selection: Vec::new(),
             pinned_repos: Vec::new(),
             task_panel_open: true,
             task_panel_dock: "bottom".to_string(),
+            commit_drafts: BTreeMap::new(),
+            closed_tabs: Vec::new(),
+            scan_depth: 3,
+            tab_order: Vec::new(),
+            hide_repo_dirs: false,
         }
     }
 }
@@ -218,6 +253,7 @@ pub struct WorkspacesFile {
     pub workspaces: Vec<Workspace>,
 }
 
+#[derive(Clone)]
 pub struct ConfigStore {
     pub dir: PathBuf,
 }
@@ -238,6 +274,10 @@ impl ConfigStore {
 
     pub fn workspaces_path(&self) -> PathBuf {
         self.dir.join("workspaces.toml")
+    }
+
+    pub fn workspaces_backup_path(&self) -> PathBuf {
+        self.dir.join("workspaces.toml.bak")
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -271,6 +311,7 @@ impl ConfigStore {
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), ConfigError> {
+        self.load_config()?;
         save_toml(&self.config_path(), config)
     }
 
@@ -280,22 +321,58 @@ impl ConfigStore {
     }
 
     pub fn save_workspaces(&self, file: &WorkspacesFile) -> Result<(), ConfigError> {
-        save_toml(&self.workspaces_path(), file)
+        let path = self.workspaces_path();
+        match fs::read_to_string(&path) {
+            Ok(previous) => {
+                parse_toml::<WorkspacesFile>(&path, &previous)?;
+                let backup = self.workspaces_backup_path();
+                write_atomic(&backup, previous.as_bytes()).map_err(|source| {
+                    ConfigError::Write {
+                        path: backup,
+                        source,
+                    }
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(ConfigError::Read { path, source }),
+        }
+        save_toml(&path, file)
+    }
+
+    /// Read an existing workspace file for import or recovery.
+    pub fn read_workspaces_file(path: &Path) -> Result<WorkspacesFile, ConfigError> {
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        parse_toml(path, &text)
+    }
+
+    /// Restore `workspaces.toml` from the last successful backup.
+    pub fn restore_workspaces_backup(&self) -> Result<WorkspacesFile, ConfigError> {
+        let backup = self.workspaces_backup_path();
+        let file = Self::read_workspaces_file(&backup)?;
+        save_toml(&self.workspaces_path(), &file)?;
+        Ok(file)
     }
 }
 
 fn load_toml<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, ConfigError> {
     match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Ok(text) => parse_toml(path, &text),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(source) => Err(ConfigError::Read {
             path: path.to_path_buf(),
             source,
         }),
     }
+}
+
+fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn save_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {
@@ -306,7 +383,7 @@ fn save_toml<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ConfigEr
     })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     // Keep dotfile symlinks intact when replacing a config file.
     let target = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_symlink() => fs::canonicalize(path)?,
@@ -333,6 +410,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_workspace_backup_does_not_replace_existing_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(directory.path());
+        let original = "[[workspace]]\nname = 'personal'\nrepos = []\n";
+        fs::write(store.workspaces_path(), original).unwrap();
+
+        assert!(store.restore_workspaces_backup().is_err());
+        assert_eq!(
+            fs::read_to_string(store.workspaces_path()).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn invalid_config_is_preserved_when_settings_are_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(directory.path());
+        let original = "[ui\n";
+        fs::write(store.config_path(), original).unwrap();
+
+        assert!(store.save_config(&AppConfig::default()).is_err());
+        assert_eq!(fs::read_to_string(store.config_path()).unwrap(), original);
+    }
 
     #[test]
     fn expand_tilde() {
@@ -430,10 +532,16 @@ mod tests {
             window_height: 900.0,
             open_tabs: vec![PathBuf::from("/repos/a"), PathBuf::from("/repos/b")],
             active_tab: Some(PathBuf::from("/repos/a")),
+            dashboard_open: false,
             selection: vec![PathBuf::from("/repos/b")],
             pinned_repos: vec![PathBuf::from("/repos/a")],
             task_panel_open: false,
             task_panel_dock: "right".to_string(),
+            commit_drafts: BTreeMap::new(),
+            closed_tabs: Vec::new(),
+            scan_depth: 3,
+            tab_order: Vec::new(),
+            hide_repo_dirs: false,
         };
         store.save_ui_state(&state).unwrap();
         assert_eq!(store.load_ui_state(), state);
@@ -458,6 +566,8 @@ mod tests {
             workspaces: vec![Workspace {
                 name: "personal".to_string(),
                 repos: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")],
+                icon: "home".to_string(),
+                color: "#2563eb".to_string(),
             }],
         };
         store.save_workspaces(&file).unwrap();
