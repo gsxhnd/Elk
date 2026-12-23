@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use cpui::{Color, IconName, Waker};
+use elk_core::cache::SnapshotCache;
 use elk_core::cli::{GitCli, GitCommand};
 use elk_core::config::{ConfigStore, WorkspacesFile, expand_path, normalize_path};
 use elk_core::error::CacheError;
@@ -25,10 +26,14 @@ use elk_core::model::{
 };
 use elk_core::scan::{ScanEvent, ScanLevel, Scanner};
 use elk_core::task::{TaskEvent, TaskQueue};
+use elk_core::watch::{DEBOUNCE, RepoWatcher};
 use elk_core::{discover, read};
 
 use crate::i18n::Lang;
 use crate::ui::mock;
+
+#[path = "data_sample.rs"]
+mod sample_data;
 
 /// One file's change in a commit: its path, additions and deletions.
 pub type FileStat = (PathBuf, usize, usize);
@@ -55,14 +60,104 @@ pub struct Workspace {
 enum Event {
     Scan(ScanEvent),
     Task(TaskEvent),
-    Discovered {
-        workspace: u64,
-        repos: Vec<PathBuf>,
-    },
     CommitBranches {
         repo: PathBuf,
         oid: String,
         branches: Vec<String>,
+    },
+    Watch(PathBuf),
+    Read(ReadResult),
+}
+
+/// UI-facing load status so empty, loading and failure stay distinct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadState<T> {
+    Idle,
+    Loading,
+    Ready(T),
+    Empty,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryQuery {
+    branch: String,
+    file: String,
+    reflog: bool,
+}
+
+enum ReadResult {
+    Diff {
+        repo: PathBuf,
+        rel: String,
+        side: Side,
+        generation: u64,
+        result: Result<read::FileDiff, String>,
+    },
+    History {
+        repo: PathBuf,
+        generation: u64,
+        skip: usize,
+        query: HistoryQuery,
+        result: Result<Vec<CommitEntry>, String>,
+    },
+    Refs {
+        repo: PathBuf,
+        generation: u64,
+        result: Result<RefSnapshot, String>,
+    },
+    CommitDetail {
+        repo: PathBuf,
+        oid: String,
+        generation: u64,
+        result: Result<CommitDetail, String>,
+    },
+    CommitDiff {
+        repo: PathBuf,
+        oid: String,
+        rel: String,
+        generation: u64,
+        result: Result<read::FileDiff, String>,
+    },
+    CommitStats {
+        repo: PathBuf,
+        oid: String,
+        generation: u64,
+        result: Result<Vec<FileStat>, String>,
+    },
+    Identity {
+        repo: PathBuf,
+        generation: u64,
+        result: String,
+    },
+    Worktrees {
+        repo: PathBuf,
+        generation: u64,
+        result: Vec<elk_core::model::WorktreeInfo>,
+    },
+    ConflictText {
+        repo: PathBuf,
+        rel: String,
+        generation: u64,
+        result: String,
+    },
+    Compare {
+        repo: PathBuf,
+        base: String,
+        head: String,
+        generation: u64,
+        result: Result<elk_core::model::CompareInfo, String>,
+    },
+    Blame {
+        repo: PathBuf,
+        rel: String,
+        generation: u64,
+        result: Result<Vec<read::BlameLine>, String>,
+    },
+    LastMessage {
+        repo: PathBuf,
+        generation: u64,
+        result: Result<String, String>,
     },
 }
 
@@ -72,6 +167,12 @@ pub enum Notice {
     AddedRepos(usize),
     /// The git engine could not start.
     EngineError(String),
+    /// Workspace or settings file could not be read.
+    ConfigError(String),
+    /// A save to disk failed.
+    SaveError(String),
+    /// File watching is unavailable; interval refresh is used instead.
+    WatchUnavailable,
 }
 
 impl Notice {
@@ -81,12 +182,23 @@ impl Notice {
                 format_args!("已添加 {n} 个仓库"),
                 format_args!("{n} repositories added"),
             ),
-            Notice::EngineError(err) => err.clone(),
+            Notice::EngineError(err) | Notice::ConfigError(err) | Notice::SaveError(err) => {
+                err.clone()
+            }
+            Notice::WatchUnavailable => lang
+                .pick(
+                    "无法监听文件变化，已改为定时刷新。",
+                    "File watching is unavailable; using timed refresh.",
+                )
+                .to_owned(),
         }
     }
 
     pub fn error(&self) -> bool {
-        matches!(self, Notice::EngineError(_))
+        matches!(
+            self,
+            Notice::EngineError(_) | Notice::ConfigError(_) | Notice::SaveError(_)
+        )
     }
 }
 
@@ -100,6 +212,9 @@ pub struct Data {
     pub history: HashMap<PathBuf, Vec<CommitEntry>>,
     pub refs: HashMap<PathBuf, RefSnapshot>,
     pub diffs: HashMap<(PathBuf, String, Side), read::FileDiff>,
+    pub diff_errors: HashMap<(PathBuf, String, Side), String>,
+    pub history_errors: HashMap<PathBuf, String>,
+    pub history_exhausted: HashSet<PathBuf>,
     /// Commit details by (repo, oid), and their per-file diffs by
     /// (repo, oid, path), filled on demand for the history page.
     pub commit_details: HashMap<(PathBuf, String), CommitDetail>,
@@ -110,15 +225,29 @@ pub struct Data {
     pub commit_branches: HashMap<(PathBuf, String), Vec<String>>,
     /// Cached top-level directories, for the sidebar tree.
     pub dirs: HashMap<PathBuf, Vec<String>>,
+    identities: HashMap<PathBuf, String>,
+    worktrees: HashMap<PathBuf, Vec<elk_core::model::WorktreeInfo>>,
+    nested_dirs: HashMap<(PathBuf, String), Vec<String>>,
+    conflict_texts: HashMap<(PathBuf, String), String>,
+    compares: HashMap<(PathBuf, String, String), elk_core::model::CompareInfo>,
+    blames: HashMap<(PathBuf, String), Vec<read::BlameLine>>,
+    last_messages: HashMap<PathBuf, String>,
+    diff_used: HashMap<(PathBuf, String, Side), u64>,
+    commit_diff_used: HashMap<(PathBuf, String, String), u64>,
+    cache_tick: u64,
+    pub compare_alert: Option<String>,
+    pub blame_preview: Option<String>,
     /// Repositories pinned to the top of the dashboard.
     pub pinned: HashSet<PathBuf>,
     /// Running and finished tasks, in submission order.
     pub tasks: Vec<Task>,
+    pub commit_outcomes: HashMap<u64, bool>,
     pub notices: Vec<Notice>,
     pub last_refresh: Option<SystemTime>,
     pub git_version: String,
     /// Command templates from `config.toml` [external].
     pub editor: String,
+    pub diff_tool: String,
     pub terminal: String,
     /// True when this is the built-in sample dataset (no engine, no disk).
     pub sample: bool,
@@ -131,7 +260,33 @@ pub struct Data {
     branch_lookup: Option<(PathBuf, bool)>,
     next_id: u64,
     full_scanned: HashSet<PathBuf>,
+    /// When workspaces.toml failed to parse, refuse to overwrite it.
+    pub workspaces_locked: bool,
+    pub workspaces_error: Option<String>,
+    watcher: Option<RepoWatcher>,
+    watch_enabled: bool,
+    scan_depth: usize,
+    read_gen: HashMap<PathBuf, u64>,
+    loading: HashSet<String>,
+    opened: HashSet<PathBuf>,
+    git_executable: String,
+    scan_concurrency: usize,
+    task_concurrency: usize,
+    pub clone_url: String,
+    pub clone_dest: String,
+    pub batch_branch: String,
+    pub batch_create: String,
+    pub batch_tag: String,
+    history_keys: HashMap<PathBuf, HistoryQuery>,
+    /// Diffs the user asked to load despite the size gate.
+    force_diffs: HashSet<(PathBuf, String, Side)>,
+    /// Latest failed task, shown as a toast by the shell.
+    pub task_alert: Option<String>,
+    /// Hide repository directory trees in the sidebar.
+    pub hide_repo_dirs: bool,
 }
+
+const HISTORY_PAGE: usize = 200;
 
 const CATEGORY_COLORS: [Color; 8] = [
     Color::hex(0x2563eb),
@@ -144,38 +299,56 @@ const CATEGORY_COLORS: [Color; 8] = [
     Color::hex(0x64748b),
 ];
 
+#[derive(PartialEq, Eq)]
+pub struct TabSession {
+    pub open: Vec<PathBuf>,
+    pub active: Option<PathBuf>,
+    pub closed: Vec<PathBuf>,
+    pub order: Vec<String>,
+    pub dashboard_open: bool,
+}
+
 impl Data {
     /// The workspaces of `workspaces.toml`, without the engine yet. [`Self::start`]
     /// attaches the scan pool and the task queue once the app can wake.
     pub fn load(store: &ConfigStore) -> Self {
-        let file: WorkspacesFile = store.load_workspaces().unwrap_or_default();
-        let mut next_id = 1_u64;
-        let workspaces = file
-            .workspaces
-            .iter()
-            .enumerate()
-            .map(|(index, workspace)| {
-                let id = next_id;
-                next_id += 1;
-                Workspace {
-                    id,
-                    name: workspace.name.clone(),
-                    icon: workspace_icon(index),
-                    color: CATEGORY_COLORS[index % CATEGORY_COLORS.len()],
-                    repos: workspace
-                        .repos
-                        .iter()
-                        .map(|repo| expand_path(&repo.to_string_lossy()))
-                        .collect(),
-                }
-            })
-            .collect();
-        Data {
-            workspaces,
+        let mut data = Data {
             pinned: store.load_ui_state().pinned_repos.into_iter().collect(),
-            next_id,
             store: Some(ConfigStore::new(store.dir.clone())),
+            scan_depth: store.load_ui_state().scan_depth.max(1),
+            hide_repo_dirs: store.load_ui_state().hide_repo_dirs,
             ..Data::empty()
+        };
+        match store.load_workspaces() {
+            Ok(file) => {
+                data.apply_workspaces(&file);
+            }
+            Err(err) => {
+                data.workspaces_locked = true;
+                data.workspaces_error = Some(err.to_string());
+                data.notices.push(Notice::ConfigError(err.to_string()));
+            }
+        }
+        data
+    }
+
+    fn apply_workspaces(&mut self, file: &WorkspacesFile) {
+        self.workspaces.clear();
+        for (index, workspace) in file.workspaces.iter().enumerate() {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.workspaces.push(Workspace {
+                id,
+                name: workspace.name.clone(),
+                icon: parse_icon(&workspace.icon).unwrap_or_else(|| workspace_icon(index)),
+                color: parse_color(&workspace.color)
+                    .unwrap_or(CATEGORY_COLORS[index % CATEGORY_COLORS.len()]),
+                repos: workspace
+                    .repos
+                    .iter()
+                    .map(|repo| expand_path(&repo.to_string_lossy()))
+                    .collect(),
+            });
         }
     }
 
@@ -189,17 +362,34 @@ impl Data {
             history: HashMap::new(),
             refs: HashMap::new(),
             diffs: HashMap::new(),
+            diff_errors: HashMap::new(),
+            history_errors: HashMap::new(),
+            history_exhausted: HashSet::new(),
             commit_details: HashMap::new(),
             commit_diffs: HashMap::new(),
             commit_stats: HashMap::new(),
             commit_branches: HashMap::new(),
             dirs: HashMap::new(),
+            identities: HashMap::new(),
+            worktrees: HashMap::new(),
+            nested_dirs: HashMap::new(),
+            conflict_texts: HashMap::new(),
+            compares: HashMap::new(),
+            blames: HashMap::new(),
+            last_messages: HashMap::new(),
+            diff_used: HashMap::new(),
+            commit_diff_used: HashMap::new(),
+            cache_tick: 0,
+            compare_alert: None,
+            blame_preview: None,
             pinned: HashSet::new(),
             tasks: Vec::new(),
+            commit_outcomes: HashMap::new(),
             notices: Vec::new(),
             last_refresh: None,
             git_version: String::new(),
             editor: String::new(),
+            diff_tool: String::new(),
             terminal: String::new(),
             sample: false,
             store: None,
@@ -210,106 +400,27 @@ impl Data {
             branch_lookup: None,
             next_id: 1,
             full_scanned: HashSet::new(),
+            workspaces_locked: false,
+            workspaces_error: None,
+            watcher: None,
+            watch_enabled: true,
+            scan_depth: 3,
+            read_gen: HashMap::new(),
+            loading: HashSet::new(),
+            opened: HashSet::new(),
+            git_executable: String::new(),
+            scan_concurrency: 6,
+            task_concurrency: 3,
+            clone_url: String::new(),
+            clone_dest: String::new(),
+            batch_branch: String::new(),
+            batch_create: String::new(),
+            batch_tag: String::new(),
+            history_keys: HashMap::new(),
+            force_diffs: HashSet::new(),
+            task_alert: None,
+            hide_repo_dirs: false,
         }
-    }
-
-    /// The built-in sample dataset, fully populated so every page renders
-    /// without a git repository in sight.
-    #[allow(
-        dead_code,
-        reason = "the screenshot binary and the tests use the sample dataset"
-    )]
-    pub fn sample() -> Self {
-        let mut data = Data::empty();
-        data.sample = true;
-        data.git_version = "git 2.54.0".to_owned();
-        data.last_refresh = Some(SystemTime::now());
-        for (index, name) in mock::WORKSPACES.iter().enumerate() {
-            let id = data.next_id;
-            data.next_id += 1;
-            data.workspaces.push(Workspace {
-                id,
-                name: (*name).to_owned(),
-                icon: workspace_icon(index),
-                color: CATEGORY_COLORS[index % CATEGORY_COLORS.len()],
-                repos: mock::REPOS
-                    .iter()
-                    .filter(|repo| repo.workspace == *name)
-                    .map(|repo| PathBuf::from(repo.path))
-                    .collect(),
-            });
-        }
-        for repo in mock::REPOS {
-            let path = PathBuf::from(repo.path);
-            data.snapshots.insert(path.clone(), sample_snapshot(repo));
-            data.dirs.insert(
-                path.clone(),
-                repo.dirs.iter().map(|dir| (*dir).to_owned()).collect(),
-            );
-            if repo.pinned {
-                data.pinned.insert(path.clone());
-            }
-            if matches!(repo.status, mock::Status::Missing) {
-                data.scan_errors
-                    .insert(path.clone(), "missing on disk".to_owned());
-            }
-            data.statuses.insert(path.clone(), sample_status());
-            let history = sample_history();
-            for commit in &history {
-                let detail = sample_commit_detail(commit);
-                let mut stats = Vec::new();
-                for (index, change) in mock::CHANGES.iter().enumerate() {
-                    let rel = if change.dir.is_empty() {
-                        change.name.to_owned()
-                    } else {
-                        format!("{}{}", change.dir, change.name)
-                    };
-                    let Some(file) = detail
-                        .files
-                        .iter()
-                        .find(|file| file.path == Path::new(&rel))
-                    else {
-                        continue;
-                    };
-                    stats.push((
-                        PathBuf::from(&rel),
-                        SAMPLE_ADDS[index % SAMPLE_ADDS.len()],
-                        SAMPLE_DELS[index % SAMPLE_DELS.len()],
-                    ));
-                    let mut diff = sample_diff();
-                    diff.binary = file.binary;
-                    data.commit_diffs
-                        .insert((path.clone(), commit.oid.clone(), rel), diff);
-                }
-                data.commit_details
-                    .insert((path.clone(), commit.oid.clone()), detail);
-                data.commit_stats
-                    .insert((path.clone(), commit.oid.clone()), stats);
-                data.commit_branches.insert(
-                    (path.clone(), commit.oid.clone()),
-                    vec!["main".to_owned(), "origin/main".to_owned()],
-                );
-            }
-            data.history.insert(path.clone(), history);
-            data.refs.insert(path.clone(), sample_refs());
-            for change in mock::CHANGES {
-                let rel = if change.dir.is_empty() {
-                    change.name.to_owned()
-                } else {
-                    format!("{}{}", change.dir, change.name)
-                };
-                let side = if change.staged {
-                    Side::Staged
-                } else if change.kind == mock::ChangeKind::Untracked {
-                    Side::Untracked
-                } else {
-                    Side::Unstaged
-                };
-                data.diffs.insert((path.clone(), rel, side), sample_diff());
-            }
-        }
-        data.tasks = vec![sample_task(1), sample_task(2)];
-        data
     }
 
     /// Spawns the scan pool and the task queue. No-op when already running.
@@ -319,6 +430,7 @@ impl Data {
         scan_concurrency: usize,
         task_concurrency: usize,
         git: &str,
+        watch: bool,
     ) {
         if self.scanner.is_some() {
             return;
@@ -329,6 +441,16 @@ impl Data {
         spawn_bridge(scan_rx, events.clone(), waker.clone(), Event::Scan);
         spawn_bridge(task_rx, events.clone(), waker.clone(), Event::Task);
         self.waker = Some(waker);
+        self.watch_enabled = watch;
+        self.git_executable = git.to_owned();
+        self.scan_concurrency = scan_concurrency;
+        self.task_concurrency = task_concurrency;
+        if let Some(store) = &self.store {
+            let cache = SnapshotCache::new(&store.cache_dir());
+            if self.snapshots.is_empty() {
+                self.snapshots = cache.load();
+            }
+        }
         self.scanner = Some(Scanner::new(scan_concurrency, scan_tx));
         match GitCli::detect(git) {
             Ok(cli) => {
@@ -341,15 +463,123 @@ impl Data {
                     .push(Notice::EngineError(format!("git: {err}")));
             }
         }
+        self.restart_watcher();
         self.refresh_all();
     }
 
-    /// Requests a light scan of every known repository.
+    /// Recreate the scan pool and task queue after Git or concurrency settings change.
+    pub fn reconfigure(
+        &mut self,
+        scan_concurrency: usize,
+        task_concurrency: usize,
+        git: &str,
+        watch: bool,
+    ) {
+        if self.sample {
+            return;
+        }
+        if scan_concurrency != self.scan_concurrency {
+            if let Some(scanner) = &self.scanner {
+                scanner.set_concurrency(scan_concurrency);
+            }
+            self.scan_concurrency = scan_concurrency;
+        }
+        if self.git_executable != git {
+            match GitCli::detect(git) {
+                Ok(cli) => {
+                    self.git_version = capture_version(&cli);
+                    if let Some(queue) = &self.queue {
+                        queue.reconfigure(Some(cli), task_concurrency);
+                    } else if let Some(waker) = self.waker.clone() {
+                        let (tx, rx) = mpsc::channel();
+                        spawn_bridge(rx, self.events.clone(), waker, Event::Task);
+                        self.queue = Some(TaskQueue::new(cli, task_concurrency, tx));
+                    }
+                }
+                Err(err) => self
+                    .notices
+                    .push(Notice::EngineError(format!("git: {err}"))),
+            }
+            self.git_executable = git.to_owned();
+        }
+        if task_concurrency != self.task_concurrency {
+            if let Some(queue) = &self.queue {
+                queue.reconfigure(None, task_concurrency);
+            }
+            self.task_concurrency = task_concurrency;
+        }
+        if self.watch_enabled != watch {
+            self.watch_enabled = watch;
+            self.restart_watcher();
+        }
+    }
+
+    fn restart_watcher(&mut self) {
+        self.watcher = None;
+        if self.sample || !self.watch_enabled {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        match RepoWatcher::new(&self.repo_paths(), DEBOUNCE, tx) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+                let events = Arc::clone(&self.events);
+                std::thread::Builder::new()
+                    .name("elk-watch-bridge".to_owned())
+                    .spawn(move || {
+                        while let Ok(path) = rx.recv() {
+                            if let Ok(mut queue) = events.lock() {
+                                queue.push(Event::Watch(path));
+                            }
+                            waker.wake();
+                        }
+                    })
+                    .ok();
+            }
+            Err(err) => {
+                tracing::warn!("file watch: {err}");
+                self.notices.push(Notice::WatchUnavailable);
+            }
+        }
+    }
+
+    /// Requests a scan of every known repository. Open detail views get a full scan.
     pub fn refresh_all(&mut self) {
         self.last_refresh = Some(SystemTime::now());
         for repo in self.repo_paths() {
-            self.request_light(&repo);
+            if self.opened.contains(&repo) || self.full_scanned.contains(&repo) {
+                self.invalidate_repo(&repo);
+                if let Some(scanner) = &self.scanner {
+                    scanner.request(repo.clone(), ScanLevel::Full, false);
+                }
+            } else {
+                self.request_light(&repo);
+            }
         }
+    }
+
+    /// Refresh the repository the user is looking at, e.g. after the window focuses.
+    pub fn refresh_focused(&mut self, repo: Option<&Path>) {
+        if let Some(repo) = repo {
+            self.refresh_repo(repo);
+        } else {
+            self.refresh_all();
+        }
+    }
+
+    pub fn mark_opened(&mut self, repo: &Path) {
+        self.opened.insert(repo.to_path_buf());
+    }
+
+    pub fn mark_closed(&mut self, repo: &Path) {
+        self.opened.remove(repo);
+        self.invalidate_repo(repo);
+        self.statuses.remove(repo);
+        self.status_errors.remove(repo);
+        self.full_scanned.remove(repo);
     }
 
     fn request_light(&self, repo: &Path) {
@@ -402,7 +632,11 @@ impl Data {
     /// Requests the full file lists of `repo` (the detail view). The scan is
     /// single-flight: later changes request it again through [`Self::rescan`].
     pub fn request_full(&mut self, repo: &Path) {
-        if self.sample || self.full_scanned.contains(repo) {
+        if self.sample {
+            return;
+        }
+        self.opened.insert(repo.to_path_buf());
+        if self.full_scanned.contains(repo) {
             return;
         }
         self.full_scanned.insert(repo.to_path_buf());
@@ -447,48 +681,122 @@ impl Data {
 
     /// Drops the finished tasks from the panel.
     pub fn clear_finished(&mut self) {
-        self.tasks.retain(|task| !task.state().is_finished());
+        if let Some(queue) = &self.queue {
+            let ids = self
+                .tasks
+                .iter()
+                .filter(|task| task.finished_at.is_some())
+                .map(|task| task.id)
+                .collect();
+            queue.clear_finished(&ids);
+        }
+        self.tasks.retain(|task| task.finished_at.is_none());
     }
 
     /// Consumes the engine events collected since the last call.
     pub fn drain(&mut self) {
         let events = std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut cache_changed = false;
         for event in events {
             match event {
-                Event::Scan(ScanEvent::Snapshot { path, result }) => match result {
-                    Ok(snapshot) => {
-                        self.snapshots.insert(path.clone(), snapshot);
-                        self.scan_errors.remove(&path);
+                Event::Scan(ScanEvent::Snapshot { path, result }) => {
+                    if !self
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.repos.contains(&path))
+                    {
+                        continue;
                     }
-                    Err(err) => {
-                        self.scan_errors.insert(path, err);
-                    }
-                },
-                Event::Scan(ScanEvent::Status { path, result }) => match result {
-                    Ok(status) => {
-                        self.statuses.insert(path.clone(), status);
-                        self.status_errors.remove(&path);
-                        self.invalidate_diffs(&path);
-                    }
-                    Err(err) => {
-                        self.status_errors.insert(path, err);
-                    }
-                },
-                Event::Task(TaskEvent::SubState { repo, state, .. }) => {
-                    if state.is_finished() {
-                        self.invalidate_repo(&repo);
-                        self.request_light(&repo);
-                        if self.statuses.contains_key(&repo) {
-                            self.full_scanned.remove(&repo);
-                            self.request_full(&repo);
+                    match result {
+                        Ok(snapshot) => {
+                            self.snapshots.insert(path.clone(), snapshot);
+                            self.scan_errors.remove(&path);
+                            cache_changed = true;
+                        }
+                        Err(err) => {
+                            cache_changed |= self.snapshots.remove(&path).is_some();
+                            self.scan_errors.insert(path, err);
                         }
                     }
                 }
-                Event::Task(TaskEvent::Finished { .. }) => {}
-                Event::Task(TaskEvent::Created(_) | TaskEvent::Log { .. }) => {}
-                Event::Discovered { workspace, repos } => {
-                    self.add_repos_to(workspace, repos);
+                Event::Scan(ScanEvent::Status { path, result }) => {
+                    if !self.opened.contains(&path) {
+                        continue;
+                    }
+                    match result {
+                        Ok(status) => {
+                            self.statuses.insert(path.clone(), status);
+                            self.status_errors.remove(&path);
+                            self.invalidate_diffs(&path);
+                        }
+                        Err(err) => {
+                            self.statuses.remove(&path);
+                            self.status_errors.insert(path, err);
+                        }
+                    }
                 }
+                Event::Task(TaskEvent::Created(task)) => {
+                    if let Some(existing) = self.tasks.iter_mut().find(|item| item.id == task.id) {
+                        *existing = task;
+                    } else {
+                        self.tasks.push(task);
+                    }
+                }
+                Event::Task(TaskEvent::SubState {
+                    task_id,
+                    repo,
+                    state,
+                }) => {
+                    if let TaskState::Failed(reason) = &state {
+                        self.task_alert = Some(format!("{}: {reason}", repo_name(&repo)));
+                    }
+                    if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id)
+                        && let Some(sub) = task.subtasks.iter_mut().find(|sub| sub.repo == repo)
+                    {
+                        sub.state = state.clone();
+                    }
+                    if state.is_finished() && self.repo_paths().contains(&repo) {
+                        self.refresh_repo(&repo);
+                    }
+                }
+                Event::Task(TaskEvent::Log {
+                    task_id,
+                    repo,
+                    line,
+                }) => {
+                    if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id)
+                        && let Some(sub) = task.subtasks.iter_mut().find(|sub| sub.repo == repo)
+                    {
+                        sub.log.push(line);
+                    }
+                }
+                Event::Task(TaskEvent::Finished(fresh)) => {
+                    let task_id = fresh.id;
+                    if matches!(fresh.kind, TaskKind::Commit { .. }) {
+                        let committed = fresh.subtasks.iter().any(|sub| {
+                            sub.steps.iter().any(|step| {
+                                step.key == "commit" && step.state == TaskState::Success
+                            })
+                        });
+                        self.commit_outcomes.insert(task_id, committed);
+                    }
+                    if matches!(fresh.kind, TaskKind::Clone { .. } | TaskKind::InitRepo)
+                        && fresh.state() == TaskState::Success
+                    {
+                        let workspace = self.default_workspace();
+                        self.add_repos_to(
+                            workspace,
+                            fresh.subtasks.iter().map(|sub| sub.repo.clone()).collect(),
+                        );
+                    }
+                    if let Some(task) = self.tasks.iter_mut().find(|task| task.id == task_id) {
+                        *task = fresh;
+                    }
+                }
+                Event::Watch(path) => {
+                    self.refresh_repo(&path);
+                }
+                Event::Read(result) => self.apply_read(result),
                 Event::CommitBranches {
                     repo,
                     oid,
@@ -504,37 +812,33 @@ impl Data {
                 }
             }
         }
-        if let Some(queue) = &self.queue {
+        if cache_changed
+            && let Some(store) = &self.store
+            && let Err(err) = SnapshotCache::new(&store.cache_dir()).save(&self.snapshots)
+        {
+            tracing::warn!("snapshot cache: {err}");
+        }
+        if self.tasks.is_empty()
+            && let Some(queue) = &self.queue
+        {
             self.tasks = queue.tasks_snapshot();
             self.tasks.sort_by_key(|task| task.id);
         }
     }
 
-    /// Scans `root` for repositories on a worker thread and adds what it finds
-    /// to the workspace `workspace`.
-    pub fn discover_into(&self, workspace: u64, root: PathBuf) {
-        if self.sample {
-            return;
+    pub fn preview_discover(&self, root: PathBuf) -> Vec<PathBuf> {
+        discover::scan_for_repos(&root, self.scan_depth)
+    }
+
+    pub fn sync_scan_depth(&mut self) {
+        if let Some(store) = &self.store {
+            self.scan_depth = store.load_ui_state().scan_depth.max(1);
         }
-        let events = Arc::clone(&self.events);
-        let waker = self.waker.clone();
-        std::thread::Builder::new()
-            .name("elk-discover".to_owned())
-            .spawn(move || {
-                let repos = discover::scan_for_repos(&root, 3);
-                if let Ok(mut queue) = events.lock() {
-                    queue.push(Event::Discovered { workspace, repos });
-                }
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            })
-            .ok();
     }
 
     /// Adds repositories to a workspace, skipping ones already known anywhere.
     pub fn add_repos_to(&mut self, workspace: u64, repos: Vec<PathBuf>) {
-        let known: HashSet<PathBuf> = self
+        let mut known: HashSet<PathBuf> = self
             .repo_paths()
             .iter()
             .map(|repo| normalize_path(repo))
@@ -549,13 +853,18 @@ impl Data {
         let mut added = 0;
         for repo in repos {
             let repo = expand_path(&repo.to_string_lossy());
-            if !known.contains(&normalize_path(&repo)) && !target.repos.contains(&repo) {
+            if !known.contains(&normalize_path(&repo))
+                && !target.repos.contains(&repo)
+                && (self.sample || read::open_repo(&repo).is_ok())
+            {
+                known.insert(normalize_path(&repo));
                 target.repos.push(repo);
                 added += 1;
             }
         }
         if added > 0 {
             self.save();
+            self.restart_watcher();
             self.refresh_all();
             self.notices.push(Notice::AddedRepos(added));
         }
@@ -581,7 +890,13 @@ impl Data {
     }
 
     /// Persists the workspace list to `workspaces.toml`.
-    pub fn save(&self) {
+    pub fn save(&mut self) {
+        if self.workspaces_locked {
+            self.notices.push(Notice::SaveError(
+                "workspaces.toml could not be read; refusing to overwrite it".to_owned(),
+            ));
+            return;
+        }
         let Some(store) = &self.store else {
             return;
         };
@@ -592,11 +907,52 @@ impl Data {
                 .map(|workspace| CoreWorkspace {
                     name: workspace.name.clone(),
                     repos: workspace.repos.clone(),
+                    icon: format!("{:?}", workspace.icon),
+                    color: color_hex(workspace.color),
                 })
                 .collect(),
         };
         if let Err(err) = store.save_workspaces(&file) {
             tracing::warn!("failed to save workspaces: {err}");
+            self.notices
+                .push(Notice::SaveError(format!("workspaces: {err}")));
+        }
+    }
+
+    /// Reload workspaces after the user repaired the file.
+    pub fn reload_workspaces(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        match store.load_workspaces() {
+            Ok(file) => {
+                self.workspaces_locked = false;
+                self.workspaces_error = None;
+                self.apply_workspaces(&file);
+                self.restart_watcher();
+                self.refresh_all();
+            }
+            Err(err) => {
+                self.workspaces_locked = true;
+                self.workspaces_error = Some(err.to_string());
+                self.notices.push(Notice::ConfigError(err.to_string()));
+            }
+        }
+    }
+
+    pub fn restore_workspaces_backup(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        match store.restore_workspaces_backup() {
+            Ok(file) => {
+                self.workspaces_locked = false;
+                self.workspaces_error = None;
+                self.apply_workspaces(&file);
+                self.restart_watcher();
+                self.refresh_all();
+            }
+            Err(err) => self.notices.push(Notice::ConfigError(err.to_string())),
         }
     }
 
@@ -702,13 +1058,67 @@ impl Data {
     pub fn set_icon(&mut self, id: u64, icon: IconName) {
         if let Some(at) = self.workspace_index(id) {
             self.workspaces[at].icon = icon;
+            self.save();
         }
     }
 
     pub fn set_color(&mut self, id: u64, color: Color) {
         if let Some(at) = self.workspace_index(id) {
             self.workspaces[at].color = color;
+            self.save();
         }
+    }
+
+    /// Remove a repository from its workspace. The files on disk stay.
+    pub fn remove_repo(&mut self, repo: &Path) {
+        for workspace in &mut self.workspaces {
+            workspace.repos.retain(|path| path != repo);
+        }
+        self.pinned.remove(repo);
+        self.mark_closed(repo);
+        self.snapshots.remove(repo);
+        self.scan_errors.remove(repo);
+        self.save();
+        self.restart_watcher();
+    }
+
+    /// Delete a category. Repositories move to the first remaining category.
+    pub fn delete_workspace(&mut self, id: u64) {
+        let Some(at) = self.workspace_index(id) else {
+            return;
+        };
+        let removed = self.workspaces.remove(at);
+        if self.workspaces.is_empty() {
+            self.default_workspace();
+        }
+        if let Some(target) = self.workspaces.first_mut() {
+            for repo in removed.repos {
+                if !target.repos.contains(&repo) {
+                    target.repos.push(repo);
+                }
+            }
+        }
+        self.save();
+    }
+
+    /// Point a registered repository at a new folder.
+    pub fn relocate_repo(&mut self, old: &Path, new: PathBuf) {
+        for workspace in &mut self.workspaces {
+            for repo in &mut workspace.repos {
+                if repo == old {
+                    *repo = new.clone();
+                }
+            }
+        }
+        if self.pinned.remove(old) {
+            self.pinned.insert(new.clone());
+        }
+        self.mark_closed(old);
+        self.snapshots.remove(old);
+        self.scan_errors.remove(old);
+        self.save();
+        self.refresh_repo(&new);
+        self.restart_watcher();
     }
 
     pub fn color_of(&self, id: u64) -> Color {
@@ -734,8 +1144,33 @@ impl Data {
             })
             .unwrap_or_default();
         dirs.sort();
-        dirs.truncate(12);
         self.dirs.insert(repo.to_path_buf(), dirs.clone());
+        dirs
+    }
+
+    /// Nested directories of `repo/rel`, loaded on demand and cached.
+    pub fn nested_dirs(&mut self, repo: &Path, rel: &str) -> Vec<String> {
+        let key = (repo.to_path_buf(), rel.to_owned());
+        if let Some(dirs) = self.nested_dirs.get(&key) {
+            return dirs.clone();
+        }
+        let root = if rel.is_empty() {
+            repo.to_path_buf()
+        } else {
+            repo.join(rel)
+        };
+        let mut dirs: Vec<String> = std::fs::read_dir(root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name != ".git" && !name.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.sort();
+        self.nested_dirs.insert(key, dirs.clone());
         dirs
     }
 
@@ -746,10 +1181,350 @@ impl Data {
     // never clone it per frame. Failures cache an empty result instead of
     // retrying the disk every frame.
 
+    fn generation_of(&self, repo: &Path) -> u64 {
+        self.read_gen.get(repo).copied().unwrap_or(0)
+    }
+
+    fn bump_gen(&mut self, repo: &Path) {
+        *self.read_gen.entry(repo.to_path_buf()).or_insert(0) += 1;
+    }
+
+    fn spawn_read(&mut self, key: String, work: impl FnOnce() -> ReadResult + Send + 'static) {
+        if !self.loading.insert(key.clone()) {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            self.loading.remove(&key);
+            self.apply_read(work());
+            return;
+        };
+        let events = Arc::clone(&self.events);
+        std::thread::Builder::new()
+            .name("elk-read".to_owned())
+            .spawn(move || {
+                let result = work();
+                if let Ok(mut queue) = events.lock() {
+                    queue.push(Event::Read(result));
+                }
+                waker.wake();
+            })
+            .ok();
+    }
+
+    fn apply_read(&mut self, result: ReadResult) {
+        match result {
+            ReadResult::Diff {
+                repo,
+                rel,
+                side,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("diff:{}:{rel}:{side:?}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                let key = (repo, rel, side);
+                match result {
+                    Ok(diff) => {
+                        self.diff_errors.remove(&key);
+                        self.diffs.insert(key.clone(), diff);
+                        self.touch_diff(&key);
+                    }
+                    Err(err) => {
+                        self.diff_errors.insert(key, err);
+                    }
+                }
+            }
+            ReadResult::History {
+                repo,
+                generation,
+                skip,
+                query,
+                result,
+            } => {
+                self.loading.remove(&format!("history:{}", repo.display()));
+                if self.generation_of(&repo) != generation
+                    || self.history_keys.get(&repo) != Some(&query)
+                {
+                    return;
+                }
+                match result {
+                    Ok(entries) => {
+                        self.history_errors.remove(&repo);
+                        if query.reflog || entries.len() < HISTORY_PAGE {
+                            self.history_exhausted.insert(repo.clone());
+                        }
+                        let slot = self.history.entry(repo).or_default();
+                        if skip == 0 {
+                            *slot = entries;
+                        } else {
+                            slot.extend(entries);
+                        }
+                    }
+                    Err(err) => {
+                        self.history_errors.insert(repo, err);
+                    }
+                }
+            }
+            ReadResult::Refs {
+                repo,
+                generation,
+                result,
+            } => {
+                self.loading.remove(&format!("refs:{}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        self.refs.insert(repo, snapshot);
+                    }
+                    Err(err) => tracing::warn!("refs {}: {err}", repo.display()),
+                }
+            }
+            ReadResult::CommitDetail {
+                repo,
+                oid,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("detail:{}:{oid}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(detail) => {
+                        self.commit_details.insert((repo, oid), detail);
+                    }
+                    Err(err) => tracing::warn!("commit {oid}: {err}"),
+                }
+            }
+            ReadResult::CommitDiff {
+                repo,
+                oid,
+                rel,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("cdiff:{}:{oid}:{rel}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(diff) => {
+                        self.commit_diffs.insert((repo, oid, rel), diff);
+                    }
+                    Err(err) => tracing::warn!("commit {oid} diff {rel}: {err}"),
+                }
+            }
+            ReadResult::CommitStats {
+                repo,
+                oid,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("stats:{}:{oid}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(stats) => {
+                        self.commit_stats.insert((repo, oid), stats);
+                    }
+                    Err(err) => tracing::warn!("commit {oid} stats: {err}"),
+                }
+            }
+            ReadResult::Identity {
+                repo,
+                generation,
+                result,
+            } => {
+                self.loading.remove(&format!("identity:{}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                self.identities.insert(repo, result);
+            }
+            ReadResult::Worktrees {
+                repo,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("worktrees:{}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                self.worktrees.insert(repo, result);
+            }
+            ReadResult::ConflictText {
+                repo,
+                rel,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("conflict:{}:{rel}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                self.conflict_texts.insert((repo, rel), result);
+            }
+            ReadResult::Compare {
+                repo,
+                base,
+                head,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("compare:{}:{base}:{head}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(info) => {
+                        self.compare_alert = Some(format!(
+                            "{head} ↑{} ↓{} · {} files",
+                            info.ahead,
+                            info.behind,
+                            info.files.len()
+                        ));
+                        self.compares.insert((repo, base, head), info);
+                    }
+                    Err(err) => self.compare_alert = Some(err),
+                }
+            }
+            ReadResult::Blame {
+                repo,
+                rel,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("blame:{}:{rel}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                match result {
+                    Ok(lines) => {
+                        self.blame_preview = Some(
+                            lines
+                                .iter()
+                                .take(8)
+                                .map(|line| {
+                                    format!("{} {}", &line.oid[..line.oid.len().min(7)], line.line)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                        self.blames.insert((repo, rel), lines);
+                    }
+                    Err(err) => self.blame_preview = Some(err),
+                }
+            }
+            ReadResult::LastMessage {
+                repo,
+                generation,
+                result,
+            } => {
+                self.loading
+                    .remove(&format!("last-message:{}", repo.display()));
+                if self.generation_of(&repo) != generation {
+                    return;
+                }
+                if let Ok(message) = result {
+                    self.last_messages.insert(repo, message);
+                }
+            }
+        }
+        self.trim_caches();
+    }
+
+    fn touch_diff(&mut self, key: &(PathBuf, String, Side)) {
+        self.cache_tick += 1;
+        self.diff_used.insert(key.clone(), self.cache_tick);
+    }
+
+    fn trim_caches(&mut self) {
+        const DIFF_CAP: usize = 64;
+        const BYTE_CAP: usize = 16 * 1024 * 1024;
+        while self.diffs.len() > DIFF_CAP {
+            let Some(oldest) = self
+                .diff_used
+                .iter()
+                .min_by_key(|(_, tick)| *tick)
+                .map(|(key, _)| key.clone())
+                .or_else(|| self.diffs.keys().next().cloned())
+            else {
+                break;
+            };
+            self.diffs.remove(&oldest);
+            self.diff_used.remove(&oldest);
+        }
+        while self.commit_diffs.len() > DIFF_CAP {
+            let Some(oldest) = self
+                .commit_diff_used
+                .iter()
+                .min_by_key(|(_, tick)| *tick)
+                .map(|(key, _)| key.clone())
+                .or_else(|| self.commit_diffs.keys().next().cloned())
+            else {
+                break;
+            };
+            self.commit_diffs.remove(&oldest);
+            self.commit_diff_used.remove(&oldest);
+        }
+        loop {
+            let bytes: usize = self
+                .diffs
+                .values()
+                .map(|diff| diff.text.len())
+                .sum::<usize>()
+                + self
+                    .commit_diffs
+                    .values()
+                    .map(|diff| diff.text.len())
+                    .sum::<usize>();
+            if bytes <= BYTE_CAP {
+                break;
+            }
+            let worktree = self.diff_used.iter().min_by_key(|(_, age)| *age);
+            let committed = self.commit_diff_used.iter().min_by_key(|(_, age)| *age);
+            match (worktree, committed) {
+                (Some((key, _)), None) => {
+                    let key = key.clone();
+                    self.diffs.remove(&key);
+                    self.diff_used.remove(&key);
+                }
+                (Some((key, a)), Some((_, b))) if a <= b => {
+                    let key = key.clone();
+                    self.diffs.remove(&key);
+                    self.diff_used.remove(&key);
+                }
+                (_, Some((key, _))) => {
+                    let key = key.clone();
+                    self.commit_diffs.remove(&key);
+                    self.commit_diff_used.remove(&key);
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
     /// Computes and caches the diff of one file.
     pub fn load_diff(&mut self, repo: &Path, rel: &str, side: Side) {
         let key = (repo.to_path_buf(), rel.to_owned(), side);
-        if self.sample || self.diffs.contains_key(&key) {
+        if self.sample || self.diff_errors.contains_key(&key) {
+            return;
+        }
+        if self.diffs.contains_key(&key) {
+            self.touch_diff(&key);
             return;
         }
         let diff_side = match side {
@@ -757,19 +1532,30 @@ impl Data {
             Side::Unstaged => read::DiffSide::Unstaged,
             Side::Untracked => read::DiffSide::Untracked,
         };
-        let diff = match read::diff_file(repo, Path::new(rel), diff_side) {
-            Ok(diff) => diff,
-            Err(err) => {
-                tracing::warn!("diff {}: {err}", Path::new(rel).display());
-                read::FileDiff {
-                    text: String::new(),
-                    additions: 0,
-                    deletions: 0,
-                    binary: false,
-                }
-            }
-        };
-        self.diffs.insert(key, diff);
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let rel_owned = rel.to_owned();
+        let force = self.force_diffs.contains(&key);
+        self.spawn_read(
+            format!("diff:{}:{rel}:{side:?}", repo.display()),
+            move || ReadResult::Diff {
+                result: read::diff_file_limited(&path, Path::new(&rel_owned), diff_side, force)
+                    .map_err(|err| err.to_string()),
+                repo: path,
+                rel: rel_owned,
+                side,
+                generation,
+            },
+        );
+    }
+
+    /// Reloads a too-large diff after the user asks for it.
+    pub fn force_load_diff(&mut self, repo: &Path, rel: &str, side: Side) {
+        let key = (repo.to_path_buf(), rel.to_owned(), side);
+        self.force_diffs.insert(key.clone());
+        self.diffs.remove(&key);
+        self.diff_errors.remove(&key);
+        self.load_diff(repo, rel, side);
     }
 
     /// The cached diff of one file, once the load step has run.
@@ -777,19 +1563,86 @@ impl Data {
         self.diffs.get(&(repo.to_path_buf(), rel.to_owned(), side))
     }
 
-    /// Caches the first page of a repository's history.
-    pub fn load_history(&mut self, repo: &Path) {
-        if self.sample || self.history.contains_key(repo) {
+    pub fn diff_error(&self, repo: &Path, rel: &str, side: Side) -> Option<&str> {
+        self.diff_errors
+            .get(&(repo.to_path_buf(), rel.to_owned(), side))
+            .map(String::as_str)
+    }
+
+    pub fn load_history(&mut self, repo: &Path, branch: &str, file: &str, reflog: bool) {
+        if self.sample {
             return;
         }
-        let entries = match read::history_page(repo, 0, 300) {
-            Ok(entries) => entries,
-            Err(err) => {
-                tracing::warn!("history {}: {err}", repo.display());
-                Vec::new()
-            }
+        let query = HistoryQuery {
+            branch: branch.to_owned(),
+            file: file.to_owned(),
+            reflog,
         };
-        self.history.insert(repo.to_path_buf(), entries);
+        if self.history_keys.get(repo) != Some(&query) {
+            self.history.remove(repo);
+            self.history_errors.remove(repo);
+            self.history_exhausted.remove(repo);
+            self.history_keys.insert(repo.to_path_buf(), query);
+        }
+        if !self.history.contains_key(repo) && !self.history_errors.contains_key(repo) {
+            self.load_more_history(repo);
+        }
+    }
+
+    pub fn load_more_history(&mut self, repo: &Path) {
+        if self.sample || self.history_exhausted.contains(repo) {
+            return;
+        }
+        let Some(query) = self.history_keys.get(repo).cloned() else {
+            return;
+        };
+        let skip = self.history.get(repo).map_or(0, Vec::len);
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        self.spawn_read(format!("history:{}", repo.display()), move || {
+            let result = if query.reflog {
+                read::reflog(&path, HISTORY_PAGE)
+            } else if !query.file.is_empty() {
+                read::file_history_page(
+                    &path,
+                    &query.branch,
+                    Path::new(&query.file),
+                    skip,
+                    HISTORY_PAGE,
+                )
+            } else {
+                read::history_from(&path, &query.branch, skip, HISTORY_PAGE)
+            };
+            ReadResult::History {
+                result: result.map_err(|err| err.to_string()),
+                repo: path,
+                generation,
+                skip,
+                query,
+            }
+        });
+    }
+
+    pub fn export_workspaces(&self, dest: &Path) -> Result<(), String> {
+        let Some(store) = &self.store else {
+            return Err("no config store".to_owned());
+        };
+        std::fs::copy(store.workspaces_path(), dest).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn import_workspaces(&mut self, src: &Path) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let imported =
+            ConfigStore::read_workspaces_file(src).and_then(|file| store.save_workspaces(&file));
+        if let Err(err) = imported {
+            self.notices
+                .push(Notice::ConfigError(format!("import: {err}")));
+            return;
+        }
+        self.reload_workspaces();
     }
 
     /// The cached history, once the load step has run.
@@ -802,19 +1655,192 @@ impl Data {
         if self.sample || self.refs.contains_key(repo) {
             return;
         }
-        let snapshot = match read::refs_snapshot(repo) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                tracing::warn!("refs {}: {err}", repo.display());
-                RefSnapshot::default()
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        self.spawn_read(format!("refs:{}", repo.display()), move || {
+            ReadResult::Refs {
+                result: read::refs_snapshot(&path).map_err(|err| err.to_string()),
+                repo: path,
+                generation,
             }
-        };
-        self.refs.insert(repo.to_path_buf(), snapshot);
+        });
     }
 
     /// The cached references, once the load step has run.
     pub fn refs(&self, repo: &Path) -> Option<&RefSnapshot> {
         self.refs.get(repo)
+    }
+
+    /// Git identity for the commit panel, cached per repository.
+    pub fn identity(&mut self, repo: &Path) -> &str {
+        if self.sample {
+            return "Sample <sample@elk>";
+        }
+        if !self.identities.contains_key(repo) {
+            self.load_identity(repo);
+        }
+        self.identities.get(repo).map(String::as_str).unwrap_or("")
+    }
+
+    fn load_identity(&mut self, repo: &Path) {
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        self.spawn_read(format!("identity:{}", repo.display()), move || {
+            ReadResult::Identity {
+                result: read::identity(&path).unwrap_or_default(),
+                repo: path,
+                generation,
+            }
+        });
+    }
+
+    /// Linked worktrees, cached until the repository is invalidated.
+    pub fn worktrees(&mut self, repo: &Path) -> &[elk_core::model::WorktreeInfo] {
+        if !self.sample && !self.worktrees.contains_key(repo) {
+            self.load_worktrees(repo);
+        }
+        self.worktrees.get(repo).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn load_worktrees(&mut self, repo: &Path) {
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        self.spawn_read(format!("worktrees:{}", repo.display()), move || {
+            ReadResult::Worktrees {
+                result: read::worktrees_snapshot(&path).unwrap_or_default(),
+                repo: path,
+                generation,
+            }
+        });
+    }
+
+    pub fn load_conflict_text(&mut self, repo: &Path, rel: &str) {
+        let key = (repo.to_path_buf(), rel.to_owned());
+        if self.sample || self.conflict_texts.contains_key(&key) {
+            return;
+        }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let rel_owned = rel.to_owned();
+        self.spawn_read(format!("conflict:{}:{rel}", repo.display()), move || {
+            ReadResult::ConflictText {
+                result: std::fs::read_to_string(path.join(&rel_owned)).unwrap_or_default(),
+                repo: path,
+                rel: rel_owned,
+                generation,
+            }
+        });
+    }
+
+    pub fn conflict_text(&self, repo: &Path, rel: &str) -> Option<&str> {
+        self.conflict_texts
+            .get(&(repo.to_path_buf(), rel.to_owned()))
+            .map(String::as_str)
+    }
+
+    pub fn load_compare(&mut self, repo: &Path, base: &str, head: &str) {
+        let key = (repo.to_path_buf(), base.to_owned(), head.to_owned());
+        if self.sample || self.compares.contains_key(&key) {
+            if let Some(info) = self.compares.get(&key) {
+                self.compare_alert = Some(format!(
+                    "{head} ↑{} ↓{} · {} files",
+                    info.ahead,
+                    info.behind,
+                    info.files.len()
+                ));
+            }
+            return;
+        }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let base_owned = base.to_owned();
+        let head_owned = head.to_owned();
+        self.spawn_read(
+            format!("compare:{}:{base}:{head}", repo.display()),
+            move || ReadResult::Compare {
+                result: read::compare_summary(&path, &base_owned, &head_owned)
+                    .map_err(|err| err.to_string()),
+                repo: path,
+                base: base_owned,
+                head: head_owned,
+                generation,
+            },
+        );
+    }
+
+    pub fn compare(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+    ) -> Option<&elk_core::model::CompareInfo> {
+        self.compares
+            .get(&(repo.to_path_buf(), base.to_owned(), head.to_owned()))
+    }
+
+    pub fn load_blame(&mut self, repo: &Path, rel: &str) {
+        let key = (repo.to_path_buf(), rel.to_owned());
+        if self.sample || self.blames.contains_key(&key) {
+            if let Some(lines) = self.blames.get(&key) {
+                self.blame_preview = Some(
+                    lines
+                        .iter()
+                        .take(8)
+                        .map(|line| format!("{} {}", &line.oid[..line.oid.len().min(7)], line.line))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            return;
+        }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let rel_owned = rel.to_owned();
+        self.spawn_read(format!("blame:{}:{rel}", repo.display()), move || {
+            ReadResult::Blame {
+                result: read::blame_file(&path, Path::new(&rel_owned))
+                    .map_err(|err| err.to_string()),
+                repo: path,
+                rel: rel_owned,
+                generation,
+            }
+        });
+    }
+
+    pub fn load_last_message(&mut self, repo: &Path) {
+        if self.sample || self.last_messages.contains_key(repo) {
+            return;
+        }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        self.spawn_read(format!("last-message:{}", repo.display()), move || {
+            ReadResult::LastMessage {
+                result: read::last_commit_message(&path).map_err(|err| err.to_string()),
+                repo: path,
+                generation,
+            }
+        });
+    }
+
+    pub fn last_message(&self, repo: &Path) -> Option<&str> {
+        self.last_messages.get(repo).map(String::as_str)
+    }
+
+    pub fn history_state(&self, repo: &Path) -> LoadState<&[CommitEntry]> {
+        if let Some(err) = self.history_errors.get(repo) {
+            return LoadState::Failed(err.clone());
+        }
+        if self
+            .loading
+            .contains(&format!("history:{}", repo.display()))
+        {
+            return LoadState::Loading;
+        }
+        match self.history.get(repo) {
+            Some(entries) if entries.is_empty() => LoadState::Empty,
+            Some(entries) => LoadState::Ready(entries),
+            None => LoadState::Idle,
+        }
     }
 
     /// Caches one commit's detail: message, parents and changed files.
@@ -823,23 +1849,17 @@ impl Data {
         if self.sample || self.commit_details.contains_key(&key) {
             return;
         }
-        let detail = match read::commit_detail(repo, oid) {
-            Ok(detail) => detail,
-            Err(err) => {
-                tracing::warn!("commit {oid}: {err}");
-                CommitDetail {
-                    oid: oid.to_owned(),
-                    summary: String::new(),
-                    message: String::new(),
-                    author: String::new(),
-                    committer: String::new(),
-                    time: SystemTime::UNIX_EPOCH,
-                    parents: Vec::new(),
-                    files: Vec::new(),
-                }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let oid_owned = oid.to_owned();
+        self.spawn_read(format!("detail:{}:{oid}", repo.display()), move || {
+            ReadResult::CommitDetail {
+                result: read::commit_detail(&path, &oid_owned).map_err(|err| err.to_string()),
+                repo: path,
+                oid: oid_owned,
+                generation,
             }
-        };
-        self.commit_details.insert(key, detail);
+        });
     }
 
     /// The cached commit detail, once the load step has run.
@@ -854,19 +1874,20 @@ impl Data {
         if self.sample || self.commit_diffs.contains_key(&key) {
             return;
         }
-        let diff = match read::diff_commit_file(repo, oid, Path::new(rel)) {
-            Ok(diff) => diff,
-            Err(err) => {
-                tracing::warn!("commit {oid} diff {}: {err}", Path::new(rel).display());
-                read::FileDiff {
-                    text: String::new(),
-                    additions: 0,
-                    deletions: 0,
-                    binary: false,
-                }
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let oid_owned = oid.to_owned();
+        let rel_owned = rel.to_owned();
+        self.spawn_read(format!("cdiff:{}:{oid}:{rel}", repo.display()), move || {
+            ReadResult::CommitDiff {
+                result: read::diff_commit_file(&path, &oid_owned, Path::new(&rel_owned))
+                    .map_err(|err| err.to_string()),
+                repo: path,
+                oid: oid_owned,
+                rel: rel_owned,
+                generation,
             }
-        };
-        self.commit_diffs.insert(key, diff);
+        });
     }
 
     /// The cached per-file diff of a commit, once the load step has run.
@@ -881,14 +1902,17 @@ impl Data {
         if self.sample || self.commit_stats.contains_key(&key) {
             return;
         }
-        let stats = match read::commit_file_stats(repo, oid) {
-            Ok(stats) => stats,
-            Err(err) => {
-                tracing::warn!("commit {oid} stats: {err}");
-                Vec::new()
+        let generation = self.generation_of(repo);
+        let path = repo.to_path_buf();
+        let oid_owned = oid.to_owned();
+        self.spawn_read(format!("stats:{}:{oid}", repo.display()), move || {
+            ReadResult::CommitStats {
+                result: read::commit_file_stats(&path, &oid_owned).map_err(|err| err.to_string()),
+                repo: path,
+                oid: oid_owned,
+                generation,
             }
-        };
-        self.commit_stats.insert(key, stats);
+        });
     }
 
     /// The cached per-file stats, once the load step has run.
@@ -941,16 +1965,29 @@ impl Data {
     }
     fn invalidate_diffs(&mut self, repo: &Path) {
         self.diffs.retain(|(path, _, _), _| path != repo);
+        self.diff_errors.retain(|(path, _, _), _| path != repo);
+        self.diff_used.retain(|(path, _, _), _| path != repo);
     }
 
     /// Drops the cached detail data of `repo` so the pages re-read it.
     fn invalidate_repo(&mut self, repo: &Path) {
+        self.bump_gen(repo);
         self.invalidate_diffs(repo);
         self.history.remove(repo);
+        self.history_errors.remove(repo);
+        self.history_exhausted.remove(repo);
         self.refs.remove(repo);
         self.dirs.remove(repo);
+        self.identities.remove(repo);
+        self.worktrees.remove(repo);
+        self.nested_dirs.retain(|(path, _), _| path != repo);
+        self.conflict_texts.retain(|(path, _), _| path != repo);
+        self.compares.retain(|(path, _, _), _| path != repo);
+        self.blames.retain(|(path, _), _| path != repo);
+        self.last_messages.remove(repo);
         self.commit_details.retain(|(path, _), _| path != repo);
         self.commit_diffs.retain(|(path, _, _), _| path != repo);
+        self.commit_diff_used.retain(|(path, _, _), _| path != repo);
         self.commit_stats.retain(|(path, _), _| path != repo);
         self.commit_branches.retain(|(path, _), _| path != repo);
         if let Some((path, current)) = &mut self.branch_lookup
@@ -982,11 +2019,20 @@ impl Data {
                 counts.dirty += 1;
             }
             counts.edits += changes.staged + changes.unstaged + changes.untracked;
+            if snapshot.ahead.is_some_and(|n| n > 0) {
+                counts.ahead += 1;
+            }
+            if snapshot.behind.is_some_and(|n| n > 0) {
+                counts.behind += 1;
+            }
             if snapshot.ahead.is_some_and(|n| n > 0) || snapshot.behind.is_some_and(|n| n > 0) {
                 counts.diverged += 1;
             }
             if snapshot.ahead.is_none() {
                 counts.no_upstream += 1;
+            }
+            if snapshot.state.marker().is_some() {
+                counts.in_progress += 1;
             }
             if changes.conflicted > 0 {
                 counts.conflicts += 1;
@@ -1002,6 +2048,73 @@ impl Data {
     pub fn open_in_editor(&self, repo: &Path) -> bool {
         open_external(&self.editor, repo)
     }
+
+    pub fn open_in_terminal(&self, repo: &Path) -> bool {
+        open_external(&self.terminal, repo)
+    }
+
+    pub fn open_diff_tool(&self, path: &Path, tool: &str) -> bool {
+        open_external(tool, path)
+    }
+
+    pub fn load_draft(&self, repo: &Path) -> elk_core::config::CommitDraft {
+        self.store
+            .as_ref()
+            .map(|store| {
+                store
+                    .load_ui_state()
+                    .commit_drafts
+                    .get(&repo.to_string_lossy().into_owned())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save_draft(&self, repo: &Path, title: &str, body: &str, amend: bool) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut state = store.load_ui_state();
+        let key = repo.to_string_lossy().into_owned();
+        if title.is_empty() && body.is_empty() && !amend {
+            state.commit_drafts.remove(&key);
+        } else {
+            state.commit_drafts.insert(
+                key,
+                elk_core::config::CommitDraft {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    amend,
+                },
+            );
+        }
+        let _ = store.save_ui_state(&state);
+    }
+
+    pub fn persist_tabs(&mut self, session: &TabSession) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut state = store.load_ui_state();
+        state.open_tabs.clone_from(&session.open);
+        state.active_tab.clone_from(&session.active);
+        state.closed_tabs.clone_from(&session.closed);
+        state.tab_order.clone_from(&session.order);
+        state.dashboard_open = session.dashboard_open;
+        if let Err(err) = store.save_ui_state(&state) {
+            self.notices.push(Notice::SaveError(err.to_string()));
+        }
+    }
+
+    pub fn set_hide_repo_dirs(&mut self, hide: bool) {
+        self.hide_repo_dirs = hide;
+        if let Some(store) = &self.store {
+            let mut state = store.load_ui_state();
+            state.hide_repo_dirs = hide;
+            let _ = store.save_ui_state(&state);
+        }
+    }
 }
 
 /// Figures over the repositories, for the summary cards and the status bar.
@@ -1012,9 +2125,12 @@ pub struct Counts {
     pub dirty: usize,
     pub edits: usize,
     pub diverged: usize,
+    pub ahead: usize,
+    pub behind: usize,
     pub no_upstream: usize,
     pub conflicts: usize,
     pub missing: usize,
+    pub in_progress: usize,
     /// The first repository with a conflict, if any.
     pub first_conflict: Option<PathBuf>,
 }
@@ -1094,21 +2210,124 @@ fn open_external(template: &str, path: &Path) -> bool {
     if template.is_empty() {
         return false;
     }
-    let command = if template.contains("{path}") {
-        template.replace("{path}", &path.display().to_string())
-    } else {
-        format!("{} '{}'", template, path.display())
-    };
-    let spawned = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(path)
-        .spawn();
-    if let Err(err) = spawned {
-        tracing::warn!("open external: {err}");
+    let mut parts = split_command(template).into_iter();
+    let Some(program) = parts.next() else {
         return false;
+    };
+    let mut substituted = false;
+    let mut args: Vec<_> = parts
+        .map(|part| {
+            if part.contains("{path}") {
+                substituted = true;
+                if part == "{path}" {
+                    return path.as_os_str().to_owned();
+                }
+                return part.replace("{path}", &path.to_string_lossy()).into();
+            }
+            part.into()
+        })
+        .collect();
+    if !substituted {
+        args.push(path.as_os_str().to_owned());
     }
-    true
+    let cwd = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().unwrap_or(path).to_path_buf()
+    };
+    match std::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(err) => {
+            tracing::warn!("open external: {err}");
+            false
+        }
+    }
+}
+
+fn split_command(command: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote = None::<char>;
+    for ch in command.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
+fn color_hex(color: Color) -> String {
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (color.r * 255.0).round() as u8,
+        (color.g * 255.0).round() as u8,
+        (color.b * 255.0).round() as u8
+    )
+}
+
+fn parse_color(text: &str) -> Option<Color> {
+    let hex = text.strip_prefix('#')?;
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color::hex(value))
+}
+
+fn parse_icon(name: &str) -> Option<IconName> {
+    Some(match name {
+        "Folders" => IconName::Folders,
+        "Folder" => IconName::Folder,
+        "Home" => IconName::Home,
+        "Building" => IconName::Building,
+        "Code" => IconName::Code,
+        "GitBranch" => IconName::GitBranch,
+        "Cloud" => IconName::Cloud,
+        "Flame" => IconName::Flame,
+        "Heart" => IconName::Heart,
+        "Star" => IconName::Star,
+        "Rocket" => IconName::Rocket,
+        "Worktree" => IconName::Worktree,
+        _ => return None,
+    })
+}
+
+/// Opens a file with the platform default application.
+pub fn open_path(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "path not found",
+        ));
+    }
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(program).arg(path).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Opens a directory using the platform's file manager without a command shell.
@@ -1217,12 +2436,14 @@ pub fn task_label(kind: &TaskKind, lang: Lang) -> String {
         TaskKind::Fetch => ("获取", "Fetch"),
         TaskKind::Pull => ("拉取", "Pull"),
         TaskKind::Push { .. } => ("推送", "Push"),
+        TaskKind::PushCommit { .. } => ("重试推送", "Retry push"),
         TaskKind::Stage { .. } => ("暂存", "Stage"),
         TaskKind::Unstage { .. } => ("取消暂存", "Unstage"),
         TaskKind::Discard { .. } => ("丢弃更改", "Discard"),
         TaskKind::Commit { push: true, .. } => ("提交并推送", "Commit and push"),
         TaskKind::Commit { .. } => ("提交", "Commit"),
         TaskKind::SwitchBranch { .. } => ("切换分支", "Switch branch"),
+        TaskKind::CreateBranch { .. } => ("新建分支", "Create branch"),
         TaskKind::RenameBranch { .. } => ("重命名分支", "Rename branch"),
         TaskKind::DeleteBranch { .. } => ("删除分支", "Delete branch"),
         TaskKind::Merge { .. } => ("合并", "Merge"),
@@ -1246,255 +2467,15 @@ pub fn task_label(kind: &TaskKind, lang: Lang) -> String {
         TaskKind::WorktreeRemove { .. } => ("移除工作树", "Remove worktree"),
         TaskKind::WorktreePrune => ("清理工作树", "Prune worktrees"),
         TaskKind::SubmoduleUpdate => ("更新子模块", "Update submodules"),
+        TaskKind::CherryPick { .. } => ("拣选提交", "Cherry-pick"),
+        TaskKind::Revert { .. } => ("还原提交", "Revert"),
+        TaskKind::Clone { .. } => ("克隆", "Clone"),
+        TaskKind::InitRepo => ("初始化仓库", "Init repository"),
+        TaskKind::Reset { .. } => ("重置", "Reset"),
     };
     lang.text(zh, en)
 }
 
-// ---- sample dataset, shaped like real engine data ----
-
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-fn sample_snapshot(repo: &mock::Repo) -> RepoSnapshot {
-    let head = match repo.branch {
-        mock::Branch::Named(name) => HeadState::Branch {
-            name: name.to_owned(),
-            upstream: Some(format!("origin/{name}")),
-        },
-        mock::Branch::Detached(oid) => HeadState::Detached(oid.to_owned()),
-    };
-    let state = match repo.status {
-        mock::Status::Merging => RepoState::Merge,
-        mock::Status::Rebasing => RepoState::Rebase,
-        mock::Status::CherryPicking => RepoState::CherryPick,
-        mock::Status::Bisecting => RepoState::Bisect,
-        _ => RepoState::Clean,
-    };
-    let worktrees = match repo.status {
-        mock::Status::Worktrees(n) => n,
-        _ => 1,
-    };
-    RepoSnapshot {
-        head,
-        state,
-        counts: ChangeCounts {
-            staged: repo.staged.into(),
-            unstaged: repo.unstaged.into(),
-            untracked: repo.untracked.into(),
-            conflicted: repo.conflicts.into(),
-        },
-        ahead: repo.ahead.map(Into::into),
-        behind: repo.behind.map(Into::into),
-        last_commit: Some(CommitSummary {
-            oid: "0000000000000000000000000000000000000000".to_owned(),
-            summary: repo.commit.summary.to_owned(),
-            author: repo.commit.author.to_owned(),
-            time: SystemTime::now() - Duration::from_secs(60 * 60 * 2),
-        }),
-        worktrees,
-        remotes: vec!["origin".to_owned()],
-        last_fetched: None,
-        flags: Default::default(),
-        scanned_at: SystemTime::now(),
-        scan_ms: 1,
-    }
-}
-
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-fn sample_status() -> RepoStatus {
-    let mut status = RepoStatus::default();
-    for change in mock::CHANGES {
-        let path = if change.dir.is_empty() {
-            PathBuf::from(change.name)
-        } else {
-            PathBuf::from(format!("{}{}", change.dir, change.name))
-        };
-        let file = FileChange {
-            path,
-            old_path: (change.kind == mock::ChangeKind::Renamed)
-                .then(|| PathBuf::from("src/theme.rs")),
-            status: match change.kind {
-                mock::ChangeKind::Added => ChangeKind::Added,
-                mock::ChangeKind::Modified => ChangeKind::Modified,
-                mock::ChangeKind::Deleted => ChangeKind::Deleted,
-                mock::ChangeKind::Renamed => ChangeKind::Renamed,
-                mock::ChangeKind::Untracked => ChangeKind::Untracked,
-                mock::ChangeKind::Conflicted => ChangeKind::Conflicted,
-            },
-            binary: change.binary,
-        };
-        if change.kind == mock::ChangeKind::Conflicted {
-            status.conflicted.push(file.path);
-        } else if change.staged {
-            status.staged.push(file);
-        } else if change.kind == mock::ChangeKind::Untracked {
-            status.untracked.push(file);
-        } else {
-            status.unstaged.push(file);
-        }
-    }
-    status
-}
-
-/// The sample diff, rebuilt as a unified patch so the diff panel's parser
-/// renders it the same way it renders a real one.
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-fn sample_diff() -> read::FileDiff {
-    let mut text = String::from(
-        "diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n",
-    );
-    for line in mock::DIFF {
-        match line.kind {
-            mock::DiffKind::Hunk => text.push_str(line.text),
-            mock::DiffKind::Context => {
-                text.push(' ');
-                text.push_str(line.text);
-            }
-            mock::DiffKind::Added => {
-                text.push('+');
-                text.push_str(line.text);
-            }
-            mock::DiffKind::Removed => {
-                text.push('-');
-                text.push_str(line.text);
-            }
-        }
-        text.push('\n');
-    }
-    read::FileDiff {
-        text,
-        additions: mock::DIFF_STAT.0.into(),
-        deletions: mock::DIFF_STAT.1.into(),
-        binary: false,
-    }
-}
-
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-fn sample_history() -> Vec<CommitEntry> {
-    mock::COMMITS
-        .iter()
-        .enumerate()
-        .map(|(index, commit)| CommitEntry {
-            oid: commit.oid.to_owned(),
-            summary: commit.summary.to_owned(),
-            author: commit.author.to_owned(),
-            time: SystemTime::now() - Duration::from_secs(3600 * (2 + 3 * index as u64)),
-            parents: commit.parents.iter().map(|p| (*p).to_owned()).collect(),
-            refs: commit.refs.iter().map(|r| (*r).to_owned()).collect(),
-        })
-        .collect()
-}
-
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-/// Per-file additions / deletions of the sample commits, echoing the shape of
-/// a real change set (some files only added, some heavily rewritten).
-const SAMPLE_ADDS: [usize; 9] = [30, 145, 31, 9, 2, 6, 140, 18, 13];
-const SAMPLE_DELS: [usize; 9] = [0, 0, 6, 0, 1, 0, 16, 156, 71];
-
-/// The detail of one sample commit: its message and the sample file list.
-fn sample_commit_detail(commit: &CommitEntry) -> CommitDetail {
-    let status = sample_status();
-    CommitDetail {
-        oid: commit.oid.clone(),
-        summary: commit.summary.clone(),
-        message: commit.summary.clone(),
-        author: format!("{} <{}@demo>", commit.author, commit.author.to_lowercase()),
-        committer: format!("{} <{}@demo>", commit.author, commit.author.to_lowercase()),
-        time: commit.time,
-        parents: commit.parents.clone(),
-        files: status
-            .staged
-            .into_iter()
-            .chain(status.unstaged)
-            .chain(status.untracked.into_iter().map(|mut file| {
-                file.status = ChangeKind::Added;
-                file
-            }))
-            .collect(),
-    }
-}
-
-fn sample_refs() -> RefSnapshot {
-    let mut snapshot = RefSnapshot::default();
-    for (name, is_head) in [("feature/polish-ui", true), ("main", false)] {
-        snapshot.local_branches.push(elk_core::model::BranchInfo {
-            name: name.to_owned(),
-            upstream: Some(format!("origin/{name}")),
-            is_head,
-            oid: "a41f9c2000000000000000000000000000000000".to_owned(),
-            summary: "Restyle the dashboard table".to_owned(),
-            is_remote: false,
-        });
-    }
-    snapshot.remote_branches.push(elk_core::model::BranchInfo {
-        name: "origin/main".to_owned(),
-        upstream: None,
-        is_head: false,
-        oid: "5f1d8e3000000000000000000000000000000000".to_owned(),
-        summary: "Tighten the session cookie flags".to_owned(),
-        is_remote: true,
-    });
-    snapshot.tags.push(TagInfo {
-        name: "v0.4.0".to_owned(),
-        target: "2d7b5f0000000000000000000000000000000000".to_owned(),
-        annotated: true,
-        message: Some("Bump the renderer to 0.4".to_owned()),
-    });
-    snapshot.remotes.push(elk_core::model::RemoteInfo {
-        name: "origin".to_owned(),
-        url: Some("git@example.com:demo/elk-ui.git".to_owned()),
-        push_url: None,
-    });
-    snapshot.stashes.push(elk_core::model::StashInfo {
-        index: 0,
-        message: "WIP on feature/polish-ui".to_owned(),
-        oid: "0e8a3b7000000000000000000000000000000000".to_owned(),
-    });
-    snapshot
-}
-
-#[allow(
-    dead_code,
-    reason = "the screenshot binary and the tests build the sample dataset"
-)]
-fn sample_task(id: u64) -> Task {
-    let (kind, total, done) = if id == 1 {
-        (TaskKind::Fetch, 12, 12)
-    } else {
-        (TaskKind::Pull, 3, 2)
-    };
-    let subtasks = (0..total)
-        .map(|index| SubTask {
-            repo: PathBuf::from(format!("~/demo/repo-{index}")),
-            state: if index < done {
-                TaskState::Success
-            } else {
-                TaskState::Running
-            },
-            log: Vec::new(),
-        })
-        .collect();
-    Task {
-        id,
-        kind,
-        subtasks,
-        started_at: Some(SystemTime::now() - Duration::from_secs(4)),
-        finished_at: (id == 1).then(SystemTime::now),
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

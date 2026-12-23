@@ -15,6 +15,8 @@ cpui::actions! {
         ToggleTasks = "toggle-tasks",
         Search = "search",
         CloseTab = "close-tab",
+        ReopenTab = "reopen-tab",
+        Commit = "commit",
         Inspect = "inspect",
         Tab1 = "tab-1",
         Tab2 = "tab-2",
@@ -60,6 +62,18 @@ pub const SHORTCUTS: &[(Command, &str, &str, &str)] = &[
         "mod-w",
         "关闭当前标签页或设置窗口",
         "Close the active tab or settings window",
+    ),
+    (
+        Command::ReopenTab,
+        "mod-shift-r",
+        "重新打开关闭的标签",
+        "Reopen the last closed tab",
+    ),
+    (
+        Command::Commit,
+        "mod-enter",
+        "提交当前仓库",
+        "Commit the current repository",
     ),
     (
         Command::Inspect,

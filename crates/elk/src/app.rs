@@ -27,28 +27,43 @@ pub struct ElkApp {
     menu_installed: bool,
     /// The scan pool and the task queue start with the first update pass.
     engine_started: bool,
+    window_was_focused: bool,
+    config_error: Option<String>,
 }
 
 impl ElkApp {
     pub fn new(store: ConfigStore, config: AppConfig) -> Self {
         let data = Data::load(&store);
+        let config_error = store.load_config().err().map(|err| err.to_string());
+        let mut state = ShellState::new();
+        let ui_state = store.load_ui_state();
+        state.restore_tabs_ordered(
+            &ui_state.open_tabs,
+            ui_state.active_tab,
+            &ui_state.closed_tabs,
+            &ui_state.tab_order,
+            ui_state.dashboard_open,
+        );
         Self {
             store,
             config,
             glass: FrostedGlass::new(),
-            state: ShellState::new(),
+            state,
             data,
             settings: SettingsState::default(),
             inspect: false,
             menu_installed: false,
             engine_started: false,
+            window_was_focused: true,
+            config_error,
         }
     }
 
     /// Writes the settings back to `config.toml`.
-    fn save(&self) {
+    fn save(&mut self) {
         if let Err(err) = self.store.save_config(&self.config) {
             tracing::warn!("failed to save config: {err}");
+            self.config_error = Some(err.to_string());
         }
     }
 
@@ -57,7 +72,33 @@ impl ElkApp {
     /// engine's notices as toasts.
     fn tick(&mut self, ui: &mut Ui<'_>, lang: Lang) {
         self.data.editor = self.config.external.editor.clone();
+        self.data.diff_tool = self.config.external.diff.clone();
         self.data.terminal = self.config.external.terminal.clone();
+        self.data.sync_scan_depth();
+        if let Some(err) = self.config_error.take() {
+            ui.toast(format!("config.toml: {err}"))
+                .danger()
+                .persistent();
+        }
+        if let Some(err) = self.data.workspaces_error.clone() {
+            ui.toast(err).danger().persistent();
+        }
+        if let Some(alert) = self.data.task_alert.take() {
+            ui.toast(alert).danger();
+            self.state.open_tasks();
+        }
+        if let Some(alert) = self.data.compare_alert.take() {
+            ui.toast(alert);
+        }
+        if let Some(preview) = self.data.blame_preview.take() {
+            ui.toast(preview).persistent();
+        }
+        let focused = ui.window_focused();
+        if focused && !self.window_was_focused {
+            let current = self.state.focused_repo();
+            self.data.refresh_focused(current.as_deref());
+        }
+        self.window_was_focused = focused;
         let interval = self.config.refresh.interval_seconds;
         if interval > 0
             && self
@@ -95,6 +136,7 @@ impl App for ElkApp {
                 self.config.git.scan_concurrency,
                 self.config.git.task_concurrency,
                 &self.config.git.executable,
+                self.config.refresh.watch,
             );
             self.engine_started = true;
         }
@@ -158,7 +200,12 @@ impl App for ElkApp {
                 settings::open(ui, lang);
             }
             self.tick(ui, lang);
+            let before = self.state.tab_session();
             let backdrop = ui::shell(ui, &mut self.state, &mut self.data, &self.config.ui, lang);
+            let after = self.state.tab_session();
+            if before != after {
+                self.data.persist_tabs(&after);
+            }
             self.glass
                 .apply(ui, backdrop, self.config.ui.glass_material);
             false
@@ -172,6 +219,14 @@ impl App for ElkApp {
         }
         if cycle_theme || settings_changed || appearance_changed {
             self.save();
+            if self.engine_started {
+                self.data.reconfigure(
+                    self.config.git.scan_concurrency,
+                    self.config.git.task_concurrency,
+                    &self.config.git.executable,
+                    self.config.refresh.watch,
+                );
+            }
         }
         if self.inspect {
             inspector(ui, lang);

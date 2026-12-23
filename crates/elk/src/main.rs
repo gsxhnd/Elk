@@ -23,10 +23,13 @@ fn main() -> Result<()> {
 
     let store = elk_core::config::ConfigStore::default_store()?;
     logging::init(&store.logs_dir())?;
-    let config = store.load_config().unwrap_or_else(|err| {
-        tracing::warn!("failed to load config: {err}");
-        Default::default()
-    });
+    let config = match store.load_config() {
+        Ok(config) => config,
+        Err(err) => {
+            tracing::warn!("failed to load config: {err}");
+            Default::default()
+        }
+    };
     tracing::info!(
         "elk {} starting; data dir {}",
         env!("CARGO_PKG_VERSION"),
