@@ -20,99 +20,66 @@ const PAD: f32 = 10.0;
 /// The radius of a commit's node.
 const NODE_R: f32 = 4.5;
 
-/// A lane, waiting for the commit it is to draw next.
-#[derive(Clone, Copy)]
-struct Slot<'a> {
-    oid: &'a str,
-    color: u8,
+/// A lane stored without borrowing the commit list, so the layout can be cached.
+#[derive(Clone)]
+pub struct OwnedSlot {
+    pub color: u8,
 }
 
-/// One row of the graph: a commit and the lanes around it.
-pub struct Row<'a> {
-    pub commit: &'a CommitEntry,
-    /// The lanes entering the row from above.
-    before: Vec<Option<Slot<'a>>>,
-    /// The lane the commit's own node is on.
-    node: usize,
-    /// The color of the node's lane.
-    color: u8,
-    /// The lanes leaving the row below.
-    after: Vec<Option<Slot<'a>>>,
-    /// Whether the commit has more than one parent.
+/// Cached graph row: lanes only; the commit is looked up by index.
+#[derive(Clone)]
+pub struct OwnedRow {
+    pub before: Vec<Option<OwnedSlot>>,
+    pub node: usize,
+    pub color: u8,
+    pub after: Vec<Option<OwnedSlot>>,
     pub merge: bool,
 }
 
-/// Lays the commits out on lanes, in the order they are given.
-pub fn layout<'a>(commits: &'a [CommitEntry]) -> Vec<Row<'a>> {
-    let mut lanes: Vec<Option<Slot<'a>>> = Vec::new();
-    let mut next_color = 0_u8;
-    let mut rows = Vec::with_capacity(commits.len());
-
-    for commit in commits {
-        let before = lanes.clone();
-        let waiting: Vec<usize> = lanes
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.is_some_and(|slot| slot.oid == commit.oid))
-            .map(|(lane, _)| lane)
-            .collect();
-
-        // The first lane waiting for the commit carries it; without one it
-        // opens a lane of its own.
-        let node = match waiting.first() {
-            Some(&lane) => lane,
-            None => {
-                let lane = free_lane(&mut lanes);
-                lanes[lane] = Some(Slot {
-                    oid: &commit.oid,
-                    color: next_color,
-                });
-                next_color = next_color.wrapping_add(1);
-                lane
-            }
-        };
-        let color = lanes[node].map_or(0, |slot| slot.color);
-        // The other lanes waiting for it end here, in this commit.
-        for &lane in waiting.iter().skip(1) {
-            lanes[lane] = None;
-        }
-
-        let mut first = true;
-        for parent in &commit.parents {
-            if first {
-                lanes[node] = Some(Slot { oid: parent, color });
-                first = false;
-            } else if !lanes
+/// Layout that can be stored between frames. Lane assignment comes from
+/// [`elk_core::graph::layout`], so the UI and the core tests share one algorithm.
+pub fn layout_owned(commits: &[CommitEntry]) -> Vec<OwnedRow> {
+    let graph_commits: Vec<elk_core::graph::GraphCommit> = commits
+        .iter()
+        .map(|commit| elk_core::graph::GraphCommit {
+            oid: commit.oid.clone(),
+            parents: commit.parents.clone(),
+        })
+        .collect();
+    let laid = elk_core::graph::layout(&graph_commits);
+    laid.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let width = row
+                .active_before
                 .iter()
-                .any(|slot| slot.is_some_and(|slot| slot.oid == parent))
-            {
-                let lane = free_lane(&mut lanes);
-                lanes[lane] = Some(Slot {
-                    oid: parent,
-                    color: next_color,
-                });
-                next_color = next_color.wrapping_add(1);
+                .chain(row.active_after.iter())
+                .copied()
+                .max()
+                .unwrap_or(row.lane)
+                + 1;
+            let slot = |lane: usize, active: &[usize]| {
+                active
+                    .contains(&lane)
+                    .then_some(OwnedSlot { color: lane as u8 })
+            };
+            OwnedRow {
+                before: (0..width)
+                    .map(|lane| slot(lane, &row.active_before))
+                    .collect(),
+                node: row.lane,
+                color: row.lane as u8,
+                after: (0..width)
+                    .map(|lane| slot(lane, &row.active_after))
+                    .collect(),
+                merge: commits[index].parents.len() > 1,
             }
-        }
-        if first {
-            // A root commit: its lane ends here.
-            lanes[node] = None;
-        }
-
-        rows.push(Row {
-            commit,
-            before,
-            node,
-            color,
-            after: lanes.clone(),
-            merge: commit.parents.len() > 1,
-        });
-    }
-    rows
+        })
+        .collect()
 }
 
-/// The number of lanes the rows need.
-pub fn lanes(rows: &[Row<'_>]) -> usize {
+/// The number of lanes the cached rows need.
+pub fn lanes_owned(rows: &[OwnedRow]) -> usize {
     rows.iter()
         .map(|row| row.before.len().max(row.after.len()))
         .max()
@@ -125,8 +92,8 @@ pub fn width(lanes: usize) -> f32 {
     PAD * 2.0 + lanes as f32 * LANE_W
 }
 
-/// Draws the lanes and the node of one row.
-pub fn draw(ui: &mut Ui<'_>, row: &Row<'_>, lanes: usize, height: f32) {
+/// Draws a cached graph row.
+pub fn draw_owned(ui: &mut Ui<'_>, row: &OwnedRow, lanes: usize, height: f32) {
     ui.canvas(width(lanes), height).paint(|p| {
         let (palette, surface) = {
             let t = p.theme();
@@ -147,20 +114,17 @@ pub fn draw(ui: &mut Ui<'_>, row: &Row<'_>, lanes: usize, height: f32) {
         let node_x = x(row.node);
 
         for lane in 0..row.before.len().max(row.after.len()) {
-            let before = row.before.get(lane).copied().flatten();
-            let after = row.after.get(lane).copied().flatten();
+            let before = row.before.get(lane).and_then(|slot| slot.as_ref());
+            let after = row.after.get(lane).and_then(|slot| slot.as_ref());
             let lane_x = x(lane);
             match (before, after) {
-                // A lane passing the row.
                 (Some(slot), Some(_)) => {
                     p.line((lane_x, 0.0), (lane_x, height), 2.0, color(slot.color))
                 }
-                // A lane that ends in this commit.
                 (Some(slot), None) => {
                     let to = if lane == row.node { lane_x } else { node_x };
                     p.line((lane_x, 0.0), (to, mid), 2.0, color(slot.color));
                 }
-                // A lane that starts at this commit.
                 (None, Some(slot)) => {
                     let from = if lane == row.node { lane_x } else { node_x };
                     p.line((from, mid), (lane_x, height), 2.0, color(slot.color));
@@ -177,15 +141,4 @@ pub fn draw(ui: &mut Ui<'_>, row: &Row<'_>, lanes: usize, height: f32) {
             p.rounded(node, NODE_R, color(row.color));
         }
     });
-}
-
-/// The first free lane, or a new one at the end.
-fn free_lane(lanes: &mut Vec<Option<Slot<'_>>>) -> usize {
-    match lanes.iter().position(|slot| slot.is_none()) {
-        Some(lane) => lane,
-        None => {
-            lanes.push(None);
-            lanes.len() - 1
-        }
-    }
 }
