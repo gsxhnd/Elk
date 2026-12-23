@@ -55,14 +55,15 @@ impl RollingFile {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
-        drop(std::mem::replace(
-            &mut self.file,
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)?,
-        ));
+        self.file.flush()?;
+        // Close the active handle before renaming so the old log is kept intact.
+        let placeholder_path = self.path.with_extension("log.rotating");
+        let placeholder = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&placeholder_path)?;
+        drop(std::mem::replace(&mut self.file, placeholder));
         // elk.log -> elk.log.1 -> ... -> elk.log.KEEP (oldest dropped)
         for i in (1..KEEP).rev() {
             let from = with_suffix(&self.path, i);
@@ -71,11 +72,12 @@ impl RollingFile {
                 let _ = std::fs::rename(&from, &to);
             }
         }
-        let _ = std::fs::rename(&self.path, with_suffix(&self.path, 1));
+        std::fs::rename(&self.path, with_suffix(&self.path, 1))?;
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
+        let _ = std::fs::remove_file(placeholder_path);
         self.written = 0;
         Ok(())
     }
@@ -119,6 +121,22 @@ mod tests {
         writer
             .write_all(&vec![b'y'; MAX_BYTES as usize + 1])
             .unwrap();
-        assert!(with_suffix(&path, 1).exists(), "old log rotated to .1");
+        writer.flush().unwrap();
+        let backup = with_suffix(&path, 1);
+        assert!(backup.exists(), "old log rotated to .1");
+        let kept = std::fs::read(&backup).unwrap();
+        assert!(
+            kept.windows(3).any(|window| window == b"xxx"),
+            "rotation must keep the previous log contents, got {} bytes",
+            kept.len()
+        );
+        assert!(
+            kept.windows(3).any(|window| window == b"yyy")
+                || std::fs::read(&path)
+                    .unwrap()
+                    .windows(3)
+                    .any(|window| window == b"yyy"),
+            "the write that triggered rotation must still be stored"
+        );
     }
 }
