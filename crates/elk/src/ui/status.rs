@@ -52,6 +52,20 @@ pub(super) fn status_bar(ui: &mut Ui<'_>, data: &Data, spacing: Spacing, opacity
                         .text_sm()
                         .muted();
                     }
+                    if let Some(fetched) = data
+                        .snapshots
+                        .values()
+                        .filter_map(|snapshot| snapshot.last_fetched)
+                        .max()
+                    {
+                        ui.text("·").muted();
+                        ui.text(lang.text(
+                            format_args!("上次获取 {}", data::when(fetched, lang)),
+                            format_args!("Fetched {}", data::when(fetched, lang)),
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
                     if !data.git_version.is_empty() {
                         ui.text("·").muted();
                         ui.text(data.git_version.as_str()).text_sm().mono().muted();

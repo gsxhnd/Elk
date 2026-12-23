@@ -28,6 +28,7 @@ use std::path::PathBuf;
 
 use cpui::{CursorIcon, IconName, Motion, Rect, Sizing, Sort, Style, Ui};
 use elk_core::config::UiConfig;
+use elk_core::model::TaskKind;
 
 use crate::data::Data;
 use crate::i18n::Lang;
@@ -96,9 +97,17 @@ pub struct ShellState {
     /// The repositories open in tabs, by path.
     open_tabs: Vec<PathBuf>,
     search: String,
-    dashboard_rows: BTreeSet<usize>,
+    dashboard_rows: BTreeSet<PathBuf>,
+    dashboard_filter: dashboard::Filter,
+    closed_tabs: Vec<PathBuf>,
+    tab_order: Vec<MainTab>,
+    pinned_tabs: Vec<PathBuf>,
+    scan_preview: Vec<PathBuf>,
+    scan_selected: BTreeSet<PathBuf>,
+    scan_workspace: Option<u64>,
     dashboard_sort: Option<Sort>,
     task_panel_open: bool,
+    task_panel_height: f32,
     /// Whether the sidebar is shown.
     sidebar_open: bool,
     sidebar_width: f32,
@@ -115,6 +124,90 @@ impl ShellState {
             sidebar_open: true,
             sidebar_width: 204.0,
             ..Self::default()
+        }
+    }
+
+    pub fn restore_tabs_ordered(
+        &mut self,
+        tabs: &[PathBuf],
+        active: Option<PathBuf>,
+        closed: &[PathBuf],
+        order: &[String],
+        dashboard_open: bool,
+    ) {
+        self.open_tabs = tabs.to_vec();
+        self.closed_tabs = closed.to_vec();
+        self.dashboard_open = dashboard_open;
+        if order.is_empty() {
+            self.tab_order = dashboard_open
+                .then_some(MainTab::Dashboard)
+                .into_iter()
+                .chain(tabs.iter().cloned().map(MainTab::Repo))
+                .collect();
+        } else {
+            self.tab_order = order
+                .iter()
+                .filter_map(|item| {
+                    if item == "dashboard" {
+                        dashboard_open.then_some(MainTab::Dashboard)
+                    } else {
+                        let path = PathBuf::from(item);
+                        tabs.contains(&path).then_some(MainTab::Repo(path))
+                    }
+                })
+                .collect();
+            if dashboard_open && !self.tab_order.contains(&MainTab::Dashboard) {
+                self.tab_order.insert(0, MainTab::Dashboard);
+            }
+            for path in tabs {
+                if !self
+                    .tab_order
+                    .iter()
+                    .any(|tab| tab == &MainTab::Repo(path.clone()))
+                {
+                    self.tab_order.push(MainTab::Repo(path.clone()));
+                }
+            }
+        }
+        self.main_tab = match active {
+            Some(path) if self.open_tabs.contains(&path) => MainTab::Repo(path),
+            _ if dashboard_open => MainTab::Dashboard,
+            _ => tabs
+                .first()
+                .cloned()
+                .map(MainTab::Repo)
+                .unwrap_or(MainTab::Dashboard),
+        };
+    }
+
+    pub fn focused_repo(&self) -> Option<PathBuf> {
+        match &self.main_tab {
+            MainTab::Repo(path) => Some(path.clone()),
+            MainTab::Dashboard => None,
+        }
+    }
+
+    pub fn tab_session(&self) -> crate::data::TabSession {
+        let order = self
+            .tab_order
+            .iter()
+            .filter_map(|tab| match tab {
+                MainTab::Dashboard => self.dashboard_open.then(|| "dashboard".to_owned()),
+                MainTab::Repo(path) => self
+                    .open_tabs
+                    .contains(path)
+                    .then(|| path.to_string_lossy().into_owned()),
+            })
+            .collect();
+        let active = self
+            .focused_repo()
+            .filter(|repo| self.open_tabs.contains(repo));
+        crate::data::TabSession {
+            open: self.open_tabs.clone(),
+            active,
+            closed: self.closed_tabs.clone(),
+            order,
+            dashboard_open: self.dashboard_open,
         }
     }
 
@@ -179,6 +272,10 @@ impl ShellState {
         self.task_panel_open = open;
         self
     }
+
+    pub fn open_tasks(&mut self) {
+        self.task_panel_open = true;
+    }
 }
 
 /// Opens the repository at `path` in a tab and shows its changes.
@@ -195,11 +292,19 @@ pub(super) struct Main<'a> {
     pub(super) open_tabs: &'a mut Vec<PathBuf>,
     pub(super) dashboard_open: &'a mut bool,
     search: &'a mut String,
-    rows: &'a mut BTreeSet<usize>,
+    rows: &'a mut BTreeSet<PathBuf>,
+    filter: &'a mut dashboard::Filter,
+    closed_tabs: &'a mut Vec<PathBuf>,
+    tab_order: &'a mut Vec<MainTab>,
+    pinned_tabs: &'a mut Vec<PathBuf>,
+    scan_preview: &'a mut Vec<PathBuf>,
+    scan_selected: &'a mut BTreeSet<PathBuf>,
+    scan_workspace: &'a mut Option<u64>,
     sort: &'a mut Option<Sort>,
     repositories: &'a mut HashMap<PathBuf, RepoState>,
     data: &'a mut Data,
     task_panel_open: bool,
+    task_panel_height: &'a mut f32,
     task_panel_progress: f32,
 }
 
@@ -207,7 +312,11 @@ impl Main<'_> {
     pub(super) fn close_tab(&mut self, tab: MainTab) {
         match tab {
             MainTab::Dashboard => *self.dashboard_open = false,
-            MainTab::Repo(path) => self.open_tabs.retain(|open| open != &path),
+            MainTab::Repo(path) => {
+                self.open_tabs.retain(|open| open != &path);
+                self.closed_tabs.push(path.clone());
+                self.data.mark_closed(&path);
+            }
         }
     }
 }
@@ -238,8 +347,16 @@ pub fn shell(
         open_tabs,
         search,
         dashboard_rows,
+        dashboard_filter,
         dashboard_sort,
+        closed_tabs,
+        tab_order,
+        pinned_tabs,
+        scan_preview,
+        scan_selected,
+        scan_workspace,
         task_panel_open,
+        task_panel_height,
         sidebar_open,
         sidebar_width,
         sidebar_drafts,
@@ -252,10 +369,18 @@ pub fn shell(
         dashboard_open,
         search,
         rows: dashboard_rows,
+        filter: dashboard_filter,
+        closed_tabs,
+        tab_order,
+        pinned_tabs,
+        scan_preview,
+        scan_selected,
+        scan_workspace,
         sort: dashboard_sort,
         repositories,
         data,
         task_panel_open: *task_panel_open,
+        task_panel_height,
         task_panel_progress,
     };
     // The tree reports what was selected while it is built.
@@ -377,6 +502,14 @@ pub fn shell(
                 }
             }
         }
+        if !main.data.workspaces_locked {
+            let registered = main.data.repo_paths();
+            main.open_tabs.retain(|repo| registered.contains(repo));
+            main.closed_tabs.retain(|repo| registered.contains(repo));
+            main.repositories
+                .retain(|repo, _| registered.contains(repo));
+            page_of(&mut main);
+        }
         status_bar(ui, main.data, spacing, status_opacity, lang);
         backdrop
     })
@@ -435,6 +568,11 @@ fn main_column(
     {
         main.close_tab(tab);
     }
+    if ui.action(Command::ReopenTab)
+        && let Some(path) = main.closed_tabs.pop()
+    {
+        open_repo(&mut *main.open_tabs, &mut *main.main_tab, path);
+    }
     let focus_search = ui.action(Command::Search);
     if focus_search {
         *main.dashboard_open = true;
@@ -469,6 +607,7 @@ fn main_column(
                         &mut *main.rows,
                         &mut *main.sort,
                         &mut *main.search,
+                        &mut *main.filter,
                         focus_search,
                         main.data,
                         &open,
@@ -511,6 +650,7 @@ fn main_column(
             main.task_panel_progress,
             spacing,
             lang,
+            main.task_panel_height,
         );
     });
     if let Some(path) = open.take() {
@@ -520,10 +660,12 @@ fn main_column(
 
 /// Applies the results of the "add repository" and "scan directory" dialogs.
 fn handle_folder_dialogs(ui: &mut Ui<'_>, main: &mut Main<'_>, lang: Lang) {
+    let dropped = ui.dropped_files().to_vec();
+    for path in dropped {
+        add_and_open_repo(ui, main, &path, lang);
+    }
     if let Some([path]) = ui.file_dialog_result(ADD_REPO) {
-        let path = path.clone();
-        let workspace = main.data.default_workspace();
-        main.data.add_repos_to(workspace, vec![path]);
+        add_and_open_repo(ui, main, &path.clone(), lang);
     } else if matches!(
         ui.file_dialog_outcome(ADD_REPO),
         Some(cpui::FileDialogOutcome::Unavailable)
@@ -536,9 +678,84 @@ fn handle_folder_dialogs(ui: &mut Ui<'_>, main: &mut Main<'_>, lang: Lang) {
     }
     if let Some([path]) = ui.file_dialog_result(SCAN_DIR) {
         let path = path.clone();
-        let workspace = main.data.default_workspace();
-        main.data.discover_into(workspace, path);
+        let found = main.data.preview_discover(path);
+        *main.scan_workspace = Some(main.data.default_workspace());
+        main.scan_selected.clear();
+        main.scan_selected.extend(found.iter().cloned());
+        *main.scan_preview = found;
+        ui.open_dialog("scan-preview");
     }
+    scan_preview_dialog(ui, main, lang);
+    if let Some([path]) = ui.file_dialog_result("init-repo") {
+        let path = path.clone();
+        let _ = main.data.submit_one(TaskKind::InitRepo, &path);
+    }
+}
+
+fn add_and_open_repo(ui: &mut Ui<'_>, main: &mut Main<'_>, path: &std::path::Path, lang: Lang) {
+    let normalized = elk_core::config::normalize_path(path);
+    let registered = main
+        .data
+        .repo_paths()
+        .into_iter()
+        .find(|repo| elk_core::config::normalize_path(repo) == normalized);
+    if let Some(repo) = registered {
+        open_repo(&mut *main.open_tabs, &mut *main.main_tab, repo);
+    } else if elk_core::read::open_repo(&normalized).is_ok() {
+        let workspace = main.data.default_workspace();
+        main.data.add_repos_to(workspace, vec![normalized.clone()]);
+        open_repo(&mut *main.open_tabs, &mut *main.main_tab, normalized);
+    } else {
+        ui.toast(lang.pick(
+            "所选目录不是 Git 仓库",
+            "The selected folder is not a Git repository",
+        ))
+        .warning();
+    }
+}
+
+fn scan_preview_dialog(ui: &mut Ui<'_>, main: &mut Main<'_>, lang: Lang) {
+    ui.dialog("scan-preview")
+        .title(lang.pick("扫描结果", "Scan results"))
+        .children(|ui| {
+            if main.scan_preview.is_empty() {
+                ui.text(lang.pick("没有发现仓库", "No repositories found"));
+            }
+            ui.scroll().h(240.0).children(|ui| {
+                for path in main.scan_preview.iter() {
+                    let mut checked = main.scan_selected.contains(path);
+                    ui.checkbox(&mut checked, data_label(path));
+                    if checked {
+                        main.scan_selected.insert(path.clone());
+                    } else {
+                        main.scan_selected.remove(path);
+                    }
+                }
+            });
+            let count = main.scan_selected.len();
+            if ui
+                .button(lang.text(
+                    format_args!("添加 {count} 个仓库"),
+                    format_args!("Add {count} repositories"),
+                ))
+                .primary()
+                .disabled(count == 0)
+                .clicked()
+            {
+                let workspace = main
+                    .scan_workspace
+                    .unwrap_or_else(|| main.data.default_workspace());
+                let selected: Vec<_> = main.scan_selected.iter().cloned().collect();
+                main.data.add_repos_to(workspace, selected);
+                main.scan_preview.clear();
+                main.scan_selected.clear();
+                ui.close_dialog("scan-preview");
+            }
+        });
+}
+
+fn data_label(path: &std::path::Path) -> String {
+    crate::data::display_path(path)
 }
 
 /// The page to show: the selected tab while it is open, else the one that
@@ -855,9 +1072,9 @@ mod interaction {
     fn subdirectory_menu_copies_a_path_relative_to_its_repository() {
         let (mut ctx, mut target, mut app) = fresh();
         // Expand elk-ui to reveal its first directory, src.
-        click(&mut ctx, &mut target, &mut app, (36.0, 194.0));
+        click(&mut ctx, &mut target, &mut app, (40.0, 190.0));
         ctx.frame(&mut target, &mut app);
-        let result = choose_context_item(&mut ctx, &mut target, &mut app, (117.0, 212.0), 2);
+        let result = choose_context_item(&mut ctx, &mut target, &mut app, (117.0, 220.0), 2);
         assert_eq!(result.clipboard.as_deref(), Some("src"));
     }
 
@@ -935,8 +1152,8 @@ mod interaction {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.state.repositories[&path].selected_commit, None);
 
-        // The first commit row of the graph, below the panel and column rows.
-        click(&mut ctx, &mut target, &mut app, (404.0, 196.0));
+        // The first commit row of the graph, below the panel, filters and column rows.
+        click(&mut ctx, &mut target, &mut app, (404.0, 204.0));
         ctx.frame(&mut target, &mut app);
 
         assert_eq!(
@@ -1015,6 +1232,24 @@ mod interaction {
             super::MainTab::Dashboard,
             "a drag does not select the tab"
         );
+    }
+
+    #[test]
+    fn restoring_tabs_respects_a_closed_dashboard() {
+        let mut state = ShellState::new();
+        let page = std::path::PathBuf::from("/repos/example");
+        state.restore_tabs_ordered(
+            std::slice::from_ref(&page),
+            Some(page.clone()),
+            &[],
+            &[],
+            false,
+        );
+
+        let restored = state.tab_session();
+        assert!(!restored.dashboard_open);
+        assert_eq!(restored.active, Some(page));
+        assert!(restored.order.iter().all(|tab| tab != "dashboard"));
     }
 
     #[test]

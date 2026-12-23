@@ -153,7 +153,7 @@ pub fn window(
                     .pb(20.0)
                     .gap(2.0)
                     .scrollbar(Scrollbar::Auto)
-                    .children(|ui| page(ui, config, state, lang, &query, searching));
+                    .children(|ui| page(ui, config, state, store, lang, &query, searching));
             });
         });
     });
@@ -220,6 +220,7 @@ fn page(
     ui: &mut Ui<'_>,
     config: &mut AppConfig,
     state: &mut SettingsState,
+    store: &ConfigStore,
     lang: Lang,
     query: &str,
     searching: bool,
@@ -237,7 +238,7 @@ fn page(
         changed |= dirty;
     }
     if searching || state.section == Section::Git {
-        let (shown, dirty) = git(ui, config, lang, query);
+        let (shown, dirty) = git(ui, config, store, lang, query);
         drawn |= shown;
         changed |= dirty;
     }
@@ -255,7 +256,9 @@ fn page(
         drawn |= shortcut_settings::list(ui, &mut state.editing_shortcut, lang, query);
     }
     if searching || state.section == Section::About {
-        drawn |= about(ui, lang, query);
+        let (shown, dirty) = about(ui, config, store, lang, query);
+        drawn |= shown;
+        changed |= dirty;
     }
     if searching && !drawn {
         ui.row().w_fill().pt(28.0).children(|ui| {
@@ -267,7 +270,13 @@ fn page(
 }
 
 /// What Elk is, and which build is running.
-fn about(ui: &mut Ui<'_>, lang: Lang, query: &str) -> bool {
+fn about(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    store: &ConfigStore,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
     let words = [
         "关于",
         "About",
@@ -284,10 +293,11 @@ fn about(ui: &mut Ui<'_>, lang: Lang, query: &str) -> bool {
         "License",
     ];
     if !matches_query(query, &words) {
-        return false;
+        return (false, false);
     }
 
     settings_heading(ui, lang.pick("关于", "About"));
+    let mut changed = false;
     let t = ui.theme();
     ui.container(panel(&t))
         .w_fill()
@@ -304,6 +314,51 @@ fn about(ui: &mut Ui<'_>, lang: Lang, query: &str) -> bool {
             ))
             .text_sm()
             .muted();
+            ui.row().gap(8.0).children(|ui| {
+                if ui
+                    .button(lang.pick("打开配置目录", "Open config folder"))
+                    .small()
+                    .clicked()
+                {
+                    let _ = crate::data::open_folder(store.dir.as_path());
+                }
+                if ui
+                    .button(lang.pick("打开配置文件", "Open config file"))
+                    .small()
+                    .clicked()
+                {
+                    let path = store.config_path();
+                    if !path.exists() {
+                        let _ = std::fs::write(&path, "");
+                    }
+                    let _ = crate::data::open_path(&path);
+                }
+                if ui
+                    .button(lang.pick("打开日志目录", "Open logs folder"))
+                    .small()
+                    .clicked()
+                {
+                    let _ = crate::data::open_folder(&store.logs_dir());
+                }
+                if ui
+                    .button(lang.pick("恢复默认设置", "Restore default settings"))
+                    .small()
+                    .clicked()
+                {
+                    ui.open_dialog("reset-settings");
+                }
+            });
+            if ui
+                .alert_dialog(
+                    "reset-settings",
+                    lang.pick("恢复默认设置？", "Restore default settings?"),
+                )
+                .confirm(lang.pick("恢复", "Restore"))
+                .confirmed()
+            {
+                *config = AppConfig::default();
+                changed = true;
+            }
         });
 
     settings_heading(ui, lang.pick("构建信息", "Build"));
@@ -334,7 +389,7 @@ fn about(ui: &mut Ui<'_>, lang: Lang, query: &str) -> bool {
         ),
         |ui| chip(ui, "MIT", t.accent),
     );
-    true
+    (true, changed)
 }
 
 fn appearance(
@@ -928,7 +983,13 @@ fn language(ui: &mut Ui<'_>, config: &mut AppConfig, lang: Lang, query: &str) ->
 }
 
 /// The Git command and how much of it runs at once.
-fn git(ui: &mut Ui<'_>, config: &mut AppConfig, lang: Lang, query: &str) -> (bool, bool) {
+fn git(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    store: &ConfigStore,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
     let show_exe = matches_query(query, &["Git 可执行文件", "Git executable", "Git", "git"]);
     let show_scan = matches_query(query, &["扫描并发", "Scan concurrency", "Git"]);
     let show_task = matches_query(query, &["任务并发", "Task concurrency", "Git"]);
@@ -936,6 +997,12 @@ fn git(ui: &mut Ui<'_>, config: &mut AppConfig, lang: Lang, query: &str) -> (boo
         return (false, false);
     }
     settings_heading(ui, "Git");
+    ui.text(lang.pick(
+        "Git 路径、并发和文件监听会立即生效，无需重启。",
+        "Git path, concurrency and file watching apply immediately.",
+    ))
+    .text_sm()
+    .muted();
     let mut changed = false;
     if show_exe {
         settings_row(
@@ -948,8 +1015,46 @@ fn git(ui: &mut Ui<'_>, config: &mut AppConfig, lang: Lang, query: &str) -> (boo
                     .placeholder("git")
                     .w(220.0)
                     .changed();
+                if ui.button(lang.pick("检测", "Detect")).small().clicked() {
+                    match elk_core::cli::GitCli::detect(&config.git.executable) {
+                        Ok(cli) => {
+                            ui.toast(format!(
+                                "{} (git {}.{}.{})",
+                                cli.path.display(),
+                                cli.version.major,
+                                cli.version.minor,
+                                cli.version.patch
+                            ))
+                            .success();
+                        }
+                        Err(err) => {
+                            ui.toast(err.to_string()).danger();
+                        }
+                    }
+                }
             },
         );
+        if let Ok(cli) = elk_core::cli::GitCli::detect(&config.git.executable) {
+            settings_row(
+                ui,
+                lang.pick("当前 Git", "Git in use"),
+                lang.pick(
+                    "实际调用的 Git 路径和版本。",
+                    "The Git binary and version Elk will run.",
+                ),
+                |ui| {
+                    ui.text(format!(
+                        "{} · {}.{}.{}",
+                        cli.path.display(),
+                        cli.version.major,
+                        cli.version.minor,
+                        cli.version.patch
+                    ))
+                    .text_sm()
+                    .muted();
+                },
+            );
+        }
     }
     if show_scan {
         settings_row(
@@ -965,6 +1070,23 @@ fn git(ui: &mut Ui<'_>, config: &mut AppConfig, lang: Lang, query: &str) -> (boo
         );
     }
     if show_task {
+        settings_row(
+            ui,
+            lang.pick("扫描深度", "Scan depth"),
+            lang.pick(
+                "扫描目录时向下查找的层数。",
+                "How many folder levels a directory scan walks.",
+            ),
+            |ui| {
+                let mut depth = store.load_ui_state().scan_depth.max(1);
+                if ui.number_input(&mut depth, 1..=8).w(96.0).changed() {
+                    let mut state = store.load_ui_state();
+                    state.scan_depth = depth;
+                    let _ = store.save_ui_state(&state);
+                    changed = true;
+                }
+            },
+        );
         settings_row(
             ui,
             lang.pick("任务并发", "Task concurrency"),

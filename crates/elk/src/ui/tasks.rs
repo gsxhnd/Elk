@@ -14,6 +14,15 @@ use crate::i18n::Lang;
 use crate::shortcuts::Command;
 use crate::theme;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Failed,
+    Done,
+}
+
 pub(super) fn task_panel(
     ui: &mut Ui<'_>,
     data: &mut Data,
@@ -21,6 +30,7 @@ pub(super) fn task_panel(
     progress: f32,
     spacing: Spacing,
     lang: Lang,
+    panel_height: &mut f32,
 ) {
     let t = ui.theme();
     let toggle_label = if open {
@@ -40,10 +50,13 @@ pub(super) fn task_panel(
         .count();
     let (_, height) = ui.window_size();
     let row_height = metrics::ROW_TASK * t.text_scale;
-    let count = data.tasks.len();
-    let visible_rows = if height < 660.0 { count.min(2) } else { count };
-    let body_height = row_height * visible_rows as f32 + visible_rows.saturating_sub(1) as f32;
+    let max_body = (height * 0.35).max(row_height * 2.0);
+    if *panel_height <= 0.0 {
+        *panel_height = max_body;
+    }
+    let body_height = (*panel_height).clamp(row_height * 2.0, height * 0.6);
     let mut clear = false;
+    let filter = ui.local_mut("task-filter", || TaskFilter::All, |filter| *filter);
     ui.column()
         .w_fill()
         .px(spacing.inset)
@@ -74,6 +87,20 @@ pub(super) fn task_panel(
                         .text_sm()
                         .muted();
                         ui.spacer();
+                        for (value, label) in [
+                            (TaskFilter::All, lang.pick("全部", "All")),
+                            (TaskFilter::Running, lang.pick("进行中", "Running")),
+                            (TaskFilter::Failed, lang.pick("失败", "Failed")),
+                            (TaskFilter::Done, lang.pick("完成", "Done")),
+                        ] {
+                            if ui.button(label).small().ghost().clicked() {
+                                ui.local_mut(
+                                    "task-filter",
+                                    || TaskFilter::All,
+                                    |slot| *slot = value,
+                                );
+                            }
+                        }
                         clear = ui
                             .button(lang.pick("清除已完成", "Clear finished"))
                             .icon(IconName::Eraser)
@@ -107,7 +134,38 @@ pub(super) fn task_panel(
                         } else {
                             Scrollbar::Never
                         })
-                        .children(|ui| task_list(ui, data, row_height, lang));
+                        .children(|ui| task_list(ui, data, row_height, lang, filter));
+                }
+                if open {
+                    let (_, handle) = ui.row().w_fill().h(6.0).children_with_response(|_| {});
+                    let hovered = handle.hovered();
+                    let pressed = handle.pressed();
+                    if hovered {
+                        ui.set_cursor(cpui::CursorIcon::ResizeVertical);
+                    }
+                    let pointer = ui.input().pointer.map(|at| at.1);
+                    let input_pressed = ui.input().pressed;
+                    let input_down = ui.input().down;
+                    ui.local_mut(
+                        "task-resize",
+                        || None::<(f32, f32)>,
+                        |drag| {
+                            if input_pressed && pressed {
+                                if let Some(at) = pointer {
+                                    *drag = Some((at, body_height));
+                                }
+                            } else if let Some((start, from)) = *drag {
+                                match (input_down, pointer) {
+                                    (true, Some(at)) => {
+                                        *panel_height = (from + (start - at))
+                                            .clamp(row_height * 2.0, height * 0.6);
+                                    }
+                                    (false, _) => *drag = None,
+                                    _ => {}
+                                }
+                            }
+                        },
+                    );
                 }
             });
         });
@@ -120,7 +178,7 @@ pub(super) fn task_panel(
     }
 }
 
-fn task_list(ui: &mut Ui<'_>, data: &mut Data, height: f32, lang: Lang) {
+fn task_list(ui: &mut Ui<'_>, data: &mut Data, height: f32, lang: Lang, filter: TaskFilter) {
     // Bars fill in one after another as the panel opens.
     let reveal = entrance(
         ui,
@@ -130,6 +188,19 @@ fn task_list(ui: &mut Ui<'_>, data: &mut Data, height: f32, lang: Lang) {
     let total = data.tasks.len();
     // Newest first: the batch just submitted leads.
     for (index, task) in data.tasks.iter().rev().enumerate() {
+        let state = task.state();
+        let keep = match filter {
+            TaskFilter::All => true,
+            TaskFilter::Running => matches!(
+                state,
+                TaskState::Running | TaskState::Queued | TaskState::Canceling
+            ),
+            TaskFilter::Failed => matches!(state, TaskState::Failed(_) | TaskState::Skipped(_)),
+            TaskFilter::Done => matches!(state, TaskState::Success | TaskState::Canceled),
+        };
+        if !keep {
+            continue;
+        }
         if index != 0 {
             ui.separator();
         }
@@ -139,7 +210,41 @@ fn task_list(ui: &mut Ui<'_>, data: &mut Data, height: f32, lang: Lang) {
             RowAction::Retry => {
                 data.retry_failed(task.id);
             }
+            RowAction::CopyLog => {
+                let log = task
+                    .subtasks
+                    .iter()
+                    .flat_map(|sub| sub.log.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.copy_text(&log);
+            }
             RowAction::None => {}
+        }
+        if task.subtasks.len() > 1 && !matches!(task.state(), TaskState::Success) {
+            for sub in &task.subtasks {
+                ui.row()
+                    .w_fill()
+                    .px(metrics::PAD_X)
+                    .gap(6.0)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(data::repo_name(&sub.repo))
+                            .text_sm()
+                            .w_fill()
+                            .truncate();
+                        ui.text(format!("{:?}", sub.state)).text_sm().muted();
+                        if !sub.state.is_finished()
+                            && ui
+                                .button(lang.pick("取消", "Cancel"))
+                                .small()
+                                .ghost()
+                                .clicked()
+                        {
+                            data.cancel(task.id, Some(&sub.repo));
+                        }
+                    });
+            }
         }
     }
 }
@@ -148,6 +253,7 @@ enum RowAction {
     None,
     Cancel,
     Retry,
+    CopyLog,
 }
 
 /// One task: state, name, progress, elapsed time and the way to stop it.
@@ -163,7 +269,7 @@ fn task_row(ui: &mut Ui<'_>, task: &Task, reveal: f32, height: f32, lang: Lang) 
         .items_center()
         .children(|ui| {
             match state {
-                TaskState::Running | TaskState::Queued => {
+                TaskState::Running | TaskState::Queued | TaskState::Canceling => {
                     ui.row()
                         .size(metrics::TILE, metrics::TILE)
                         .center()
@@ -197,6 +303,25 @@ fn task_row(ui: &mut Ui<'_>, task: &Task, reveal: f32, height: f32, lang: Lang) 
                         _ => t.muted_foreground,
                     })
                     .truncate();
+                if let Some(sub) = task.subtasks.iter().find(|sub| !sub.log.is_empty()) {
+                    ui.text(sub.log.last().cloned().unwrap_or_default())
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                }
+                for sub in &task.subtasks {
+                    if let TaskState::Failed(reason) = &sub.state {
+                        ui.text(format!("{}: {reason}", data::repo_name(&sub.repo)))
+                            .text_sm()
+                            .text_color(theme::on_tint(&t, t.danger))
+                            .truncate();
+                    }
+                    for step in &sub.steps {
+                        ui.text(format!("{} {}", step.key, step.detail))
+                            .text_sm()
+                            .muted();
+                    }
+                }
             });
             let counts = task.counts();
             let finished = counts.success + counts.failed + counts.skipped + counts.canceled;
@@ -206,7 +331,7 @@ fn task_row(ui: &mut Ui<'_>, task: &Task, reveal: f32, height: f32, lang: Lang) 
                 finished as f32 / task.subtasks.len() as f32
             };
             let color = match state {
-                TaskState::Running | TaskState::Queued => t.accent,
+                TaskState::Running | TaskState::Queued | TaskState::Canceling => t.accent,
                 TaskState::Success => t.success,
                 TaskState::Failed(_) | TaskState::Skipped(_) => t.danger,
                 TaskState::Canceled => t.muted_foreground,
@@ -223,7 +348,21 @@ fn task_row(ui: &mut Ui<'_>, task: &Task, reveal: f32, height: f32, lang: Lang) 
                 .mono()
                 .muted()
                 .w(metrics::COL_ELAPSED);
-            if matches!(state, TaskState::Running | TaskState::Queued) {
+            if ui
+                .button("")
+                .icon(IconName::Copy)
+                .icon_only()
+                .small()
+                .ghost()
+                .tooltip(lang.pick("复制日志", "Copy log"))
+                .clicked()
+            {
+                action = RowAction::CopyLog;
+            }
+            if matches!(
+                state,
+                TaskState::Running | TaskState::Queued | TaskState::Canceling
+            ) {
                 if ui
                     .button("")
                     .icon(IconName::Close)
@@ -236,7 +375,7 @@ fn task_row(ui: &mut Ui<'_>, task: &Task, reveal: f32, height: f32, lang: Lang) 
                 {
                     action = RowAction::Cancel;
                 }
-            } else if matches!(state, TaskState::Failed(_) | TaskState::Canceled) {
+            } else if elk_core::task::can_retry(task) {
                 let retry = lang.pick("重试", "Retry");
                 if ui
                     .button("")

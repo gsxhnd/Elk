@@ -1,6 +1,7 @@
 //! Closable page tabs across the top of the main column.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Motion, Response, Scrollbar, Ui};
 
@@ -20,6 +21,11 @@ struct Rail<'a> {
     shortcut_index: Option<usize>,
     chosen: &'a Cell<Option<MainTab>>,
     closed: &'a Cell<Option<MainTab>>,
+    close_others: &'a Cell<Option<MainTab>>,
+    close_left: &'a Cell<Option<MainTab>>,
+    close_right: &'a Cell<Option<MainTab>>,
+    pin_tab: &'a Cell<Option<PathBuf>>,
+    branch_of: &'a std::collections::HashMap<PathBuf, String>,
     lang: Lang,
 }
 
@@ -51,29 +57,74 @@ pub(super) fn workspace_tabs(
     let insets = ui.title_bar_insets();
     let strip = chrome::strip_height(ui);
     let t = ui.theme();
-    let mut tabs: Vec<TabItem> = Vec::with_capacity(main.open_tabs.len() + 1);
-    if *main.dashboard_open {
-        tabs.push(TabItem {
-            value: MainTab::Dashboard,
-            label: lang.pick("看板", "Dashboard").to_owned(),
-            icon: IconName::Table,
-            dirty: false,
-            number: 1,
-        });
+    if main.tab_order.is_empty() {
+        if *main.dashboard_open {
+            main.tab_order.push(MainTab::Dashboard);
+        }
+        for path in main.open_tabs.iter() {
+            main.tab_order.push(MainTab::Repo(path.clone()));
+        }
+    }
+    main.tab_order.retain(|tab| match tab {
+        MainTab::Dashboard => *main.dashboard_open,
+        MainTab::Repo(path) => main.open_tabs.contains(path),
+    });
+    if *main.dashboard_open && !main.tab_order.contains(&MainTab::Dashboard) {
+        main.tab_order.insert(0, MainTab::Dashboard);
     }
     for path in main.open_tabs.iter() {
-        let dirty = main
-            .data
-            .snapshots
-            .get(path)
-            .is_some_and(|snapshot| snapshot.counts.is_dirty());
-        tabs.push(TabItem {
-            value: MainTab::Repo(path.clone()),
-            label: data::repo_name(path),
-            icon: IconName::Folder,
-            dirty,
-            number: tabs.len() + 1,
-        });
+        if !main
+            .tab_order
+            .iter()
+            .any(|tab| tab == &MainTab::Repo(path.clone()))
+        {
+            main.tab_order.push(MainTab::Repo(path.clone()));
+        }
+    }
+    let mut tabs: Vec<TabItem> = Vec::with_capacity(main.tab_order.len());
+    for value in main.tab_order.iter() {
+        match value {
+            MainTab::Dashboard => tabs.push(TabItem {
+                value: MainTab::Dashboard,
+                label: lang.pick("看板", "Dashboard").to_owned(),
+                icon: IconName::Table,
+                dirty: false,
+                number: tabs.len() + 1,
+            }),
+            MainTab::Repo(path) => {
+                let dirty = main
+                    .data
+                    .snapshots
+                    .get(path)
+                    .is_some_and(|snapshot| snapshot.counts.is_dirty());
+                let name = data::repo_name(path);
+                let duplicate = main
+                    .open_tabs
+                    .iter()
+                    .filter(|other| data::repo_name(other) == name)
+                    .count()
+                    > 1;
+                let label = if duplicate {
+                    path.parent()
+                        .and_then(|parent| parent.file_name())
+                        .map(|parent| format!("{}/{}", parent.to_string_lossy(), name))
+                        .unwrap_or(name)
+                } else {
+                    name
+                };
+                tabs.push(TabItem {
+                    value: MainTab::Repo(path.clone()),
+                    label,
+                    icon: if main.pinned_tabs.contains(path) {
+                        IconName::Pin
+                    } else {
+                        IconName::Folder
+                    },
+                    dirty,
+                    number: tabs.len() + 1,
+                });
+            }
+        }
     }
 
     let shortcut_tab =
@@ -95,11 +146,35 @@ pub(super) fn workspace_tabs(
     );
     let chosen = Cell::new(None::<MainTab>);
     let closed = Cell::new(None::<MainTab>);
+    let close_others = Cell::new(None::<MainTab>);
+    let close_left = Cell::new(None::<MainTab>);
+    let close_right = Cell::new(None::<MainTab>);
+    let pin_tab = Cell::new(None::<PathBuf>);
+    let branch_of: std::collections::HashMap<PathBuf, String> = main
+        .open_tabs
+        .iter()
+        .filter_map(|path| {
+            main.data
+                .snapshots
+                .get(path)
+                .and_then(|snapshot| match &snapshot.head {
+                    elk_core::model::HeadState::Branch { name, .. } => {
+                        Some((path.clone(), name.clone()))
+                    }
+                    _ => None,
+                })
+        })
+        .collect();
     let rail = Rail {
         selected: &selected,
         shortcut_index,
         chosen: &chosen,
         closed: &closed,
+        close_others: &close_others,
+        close_left: &close_left,
+        close_right: &close_right,
+        pin_tab: &pin_tab,
+        branch_of: &branch_of,
         lang,
     };
     // The rail's own order after a drag or an Alt+arrow move.
@@ -170,6 +245,7 @@ pub(super) fn workspace_tabs(
     if moved.is_some() {
         // The rail moved a tab: keep the shell's pages in the order it shows.
         *main.dashboard_open = tabs.iter().any(|item| item.value == MainTab::Dashboard);
+        *main.tab_order = tabs.iter().map(|item| item.value.clone()).collect();
         main.open_tabs.clear();
         main.open_tabs
             .extend(tabs.iter().filter_map(|item| match &item.value {
@@ -182,6 +258,36 @@ pub(super) fn workspace_tabs(
     }
     if let Some(tab) = closed.take() {
         main.close_tab(tab);
+    }
+    if let Some(keep) = close_others.take() {
+        let others: Vec<_> = main
+            .open_tabs
+            .iter()
+            .filter(|path| keep != MainTab::Repo((*path).clone()))
+            .cloned()
+            .collect();
+        for path in others {
+            if !main.pinned_tabs.contains(&path) {
+                main.close_tab(MainTab::Repo(path));
+            }
+        }
+        if keep != MainTab::Dashboard {
+            *main.dashboard_open = false;
+        }
+        *main.main_tab = keep;
+    }
+    if let Some(keep) = close_left.take() {
+        close_tabs_beside(main, &keep, true);
+    }
+    if let Some(keep) = close_right.take() {
+        close_tabs_beside(main, &keep, false);
+    }
+    if let Some(path) = pin_tab.take() {
+        if let Some(at) = main.pinned_tabs.iter().position(|pinned| pinned == &path) {
+            main.pinned_tabs.remove(at);
+        } else {
+            main.pinned_tabs.push(path);
+        }
     }
 }
 
@@ -303,9 +409,65 @@ fn tab_button(ui: &mut Ui<'_>, item: &TabItem, rail: &Rail<'_>, response: &Respo
     if response.clicked() {
         chosen.set(Some(tab.clone()));
     }
+    if let MainTab::Repo(path) = &tab {
+        let branch = rail.branch_of.get(path).cloned().unwrap_or_default();
+        let tip = if branch.is_empty() {
+            path.display().to_string()
+        } else {
+            format!("{} · {branch}", path.display())
+        };
+        ui.tooltip(response, tip);
+    }
     // Browser-style: middle-clicking the tab body closes it. The close button
     // above handles its own clicks, so a middle click there never reaches here.
     if response.middle_clicked() {
-        closed.set(Some(tab));
+        rail.closed.set(Some(tab.clone()));
     }
+    ui.context_menu(response).children(|ui| {
+        if ui.menu_item(lang.pick("关闭标签", "Close tab")).clicked() {
+            rail.closed.set(Some(tab.clone()));
+        }
+        if ui
+            .menu_item(lang.pick("关闭其他标签", "Close other tabs"))
+            .clicked()
+        {
+            rail.close_others.set(Some(tab.clone()));
+        }
+        if ui
+            .menu_item(lang.pick("关闭左侧标签", "Close tabs to the left"))
+            .clicked()
+        {
+            rail.close_left.set(Some(tab.clone()));
+        }
+        if ui
+            .menu_item(lang.pick("关闭右侧标签", "Close tabs to the right"))
+            .clicked()
+        {
+            rail.close_right.set(Some(tab.clone()));
+        }
+        if let MainTab::Repo(path) = &tab
+            && ui.menu_item(lang.pick("固定标签", "Pin tab")).clicked()
+        {
+            rail.pin_tab.set(Some(path.clone()));
+        }
+    });
+}
+
+fn close_tabs_beside(main: &mut Main<'_>, keep: &MainTab, left: bool) {
+    let order = main.tab_order.clone();
+    let Some(at) = order.iter().position(|tab| tab == keep) else {
+        return;
+    };
+    let victims: Vec<MainTab> = if left {
+        order[..at].to_vec()
+    } else {
+        order[at + 1..].to_vec()
+    };
+    for tab in victims {
+        match &tab {
+            MainTab::Repo(path) if main.pinned_tabs.contains(path) => {}
+            _ => main.close_tab(tab),
+        }
+    }
+    *main.main_tab = keep.clone();
 }

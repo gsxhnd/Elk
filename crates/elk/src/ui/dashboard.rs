@@ -26,6 +26,22 @@ const COL_SYNC: [f32; 2] = [65.0, 56.0];
 const COL_STATUS: f32 = 116.0;
 const COL_COMMIT_MIN: f32 = 150.0;
 
+/// Quick filters driven by the summary cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Dirty,
+    Ahead,
+    Behind,
+    Conflicts,
+    NoUpstream,
+    InProgress,
+    Missing,
+    Pinned,
+    Workspace(u64),
+}
+
 /// The board of all repositories. Double-clicking a row (or Enter on it) opens
 /// the repository; `open` reports it back to the shell.
 #[allow(
@@ -34,9 +50,10 @@ const COL_COMMIT_MIN: f32 = 150.0;
 )]
 pub fn dashboard(
     ui: &mut Ui<'_>,
-    rows: &mut BTreeSet<usize>,
+    rows: &mut BTreeSet<PathBuf>,
     sort: &mut Option<Sort>,
     search: &mut String,
+    filter: &mut Filter,
     focus_search: bool,
     data: &mut Data,
     open: &Cell<Option<PathBuf>>,
@@ -51,12 +68,70 @@ pub fn dashboard(
         .children(|ui| {
             let width = ui.available_width();
             header(ui, lang);
-            summary(ui, data, width < 540.0, lang);
-            ui.separator();
-            if toolbar(ui, data, sort, search, focus_search, lang) {
-                rows.clear();
+            if data.workspaces_locked {
+                ui.row().w_fill().gap(8.0).children(|ui| {
+                    ui.text(lang.pick(
+                        "工作区配置无法读取，已禁止覆盖原文件。",
+                        "Workspace config could not be read; the original file will not be overwritten.",
+                    ))
+                    .text_sm();
+                    if ui.button(lang.pick("重新加载", "Reload")).small().clicked() {
+                        data.reload_workspaces();
+                    }
+                    if ui
+                        .button(lang.pick("恢复备份", "Restore backup"))
+                        .small()
+                        .clicked()
+                    {
+                        data.restore_workspaces_backup();
+                    }
+                });
             }
-            table(ui, rows, sort, search, data, open, lang);
+            summary(ui, data, filter, width < 540.0, lang);
+            ui.separator();
+            toolbar(ui, data, sort, search, *filter, focus_search, lang);
+            let visible = visible_repositories(data, search, *filter, *sort);
+            rows.retain(|path| visible.contains(path));
+            batch_bar(ui, data, rows, lang);
+            table(ui, rows, sort, &visible, data, open, lang);
+            clone_dialog(ui, data, lang);
+            batch_dialogs(ui, data, rows, lang);
+        });
+}
+
+fn clone_dialog(ui: &mut Ui<'_>, data: &mut Data, lang: Lang) {
+    ui.dialog("clone-repo")
+        .title(lang.pick("克隆仓库", "Clone repository"))
+        .children(|ui| {
+            ui.text_input(&mut data.clone_url)
+                .placeholder(lang.pick("远程地址", "Remote URL"))
+                .w_fill();
+            ui.text_input(&mut data.clone_dest)
+                .placeholder(lang.pick("目标目录", "Destination folder"))
+                .w_fill();
+            let ready = !data.clone_url.trim().is_empty() && !data.clone_dest.trim().is_empty();
+            if ui
+                .button(lang.pick("克隆", "Clone"))
+                .primary()
+                .disabled(!ready)
+                .clicked()
+            {
+                let dest_path = elk_core::config::expand_path(data.clone_dest.trim());
+                if data
+                    .submit_one(
+                        TaskKind::Clone {
+                            url: data.clone_url.trim().to_owned(),
+                            dest: dest_path.clone(),
+                        },
+                        &dest_path,
+                    )
+                    .is_some()
+                {
+                    data.clone_url.clear();
+                    data.clone_dest.clear();
+                    ui.close_dialog("clone-repo");
+                }
+            }
         });
 }
 
@@ -88,6 +163,22 @@ fn header(ui: &mut Ui<'_>, lang: Lang) {
             if ui.button(add).icon(IconName::Plus).primary().clicked() {
                 ui.show_file_dialog(ADD_REPO, FileDialog::open_folder());
             }
+            if ui
+                .button(lang.pick("初始化仓库", "Init repository"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.show_file_dialog("init-repo", FileDialog::open_folder());
+            }
+            if ui
+                .button(lang.pick("克隆仓库", "Clone repository"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.open_dialog("clone-repo");
+            }
         });
 }
 
@@ -98,16 +189,16 @@ fn toolbar(
     data: &mut Data,
     sort: &mut Option<Sort>,
     search: &mut String,
+    filter: Filter,
     focus_search: bool,
     lang: Lang,
-) -> bool {
+) {
     let title = lang.pick("全部仓库", "All repositories");
     let sort_label = lang.pick("排序", "Sort");
     let refresh = lang.pick("刷新", "Refresh");
     let fetch = lang.pick("Fetch 全部", "Fetch all");
     let search_key = ui.key_for(Command::Search);
     let compact = ui.available_width() < 640.0;
-    let mut search_changed = false;
     ui.row()
         .w_fill()
         .gap(metrics::GAP_ROW)
@@ -117,8 +208,7 @@ fn toolbar(
             if !compact {
                 ui.spacer();
             }
-            let changed = ui
-                .row()
+            ui.row()
                 .w_fill()
                 .min_w(0.0)
                 .max_w(270.0)
@@ -137,7 +227,6 @@ fn toolbar(
                     if !compact && let Some(key) = search_key {
                         ui.kbd(key);
                     }
-                    search.changed()
                 });
             // The header's sort arrow drives the order; this button clears it.
             if ui
@@ -182,13 +271,31 @@ fn toolbar(
                     .key("fetch-all");
                 }
             }
-            search_changed = changed;
+            if (filter != Filter::All || !search.trim().is_empty())
+                && ui
+                    .button(lang.pick("获取筛选结果", "Fetch filtered"))
+                    .small()
+                    .ghost()
+                    .clicked()
+            {
+                let repos = visible_repositories(data, search, filter, *sort);
+                let _ = data.submit(TaskKind::Fetch, repos);
+            }
+            if (filter != Filter::All || !search.trim().is_empty())
+                && ui
+                    .button(lang.pick("拉取筛选结果", "Pull filtered"))
+                    .small()
+                    .ghost()
+                    .clicked()
+            {
+                let repos = visible_repositories(data, search, filter, *sort);
+                let _ = data.submit(TaskKind::Pull, repos);
+            }
         });
-    search_changed
 }
 
 /// Four figures over the table, counted from the repositories themselves.
-fn summary(ui: &mut Ui<'_>, data: &Data, compact: bool, lang: Lang) {
+fn summary(ui: &mut Ui<'_>, data: &Data, filter: &mut Filter, compact: bool, lang: Lang) {
     let t = ui.theme();
     let c = data.counts();
     // One reveal drives four cards that arrive in sequence, left to right.
@@ -201,19 +308,22 @@ fn summary(ui: &mut Ui<'_>, data: &Data, compact: bool, lang: Lang) {
         .w_fill()
         .gap(metrics::GAP_ROW)
         .children(|ui| {
-            revealed_card(
+            if filter_card(
                 ui,
                 stagger(reveal, 0, 4, 0.14),
                 IconName::Folders,
                 c.repos,
-                lang.pick("仓库", "Repositories"),
+                lang.pick("全部", "All"),
                 lang.text(
                     format_args!("{} 个工作区", c.workspaces),
                     format_args!("{} workspaces", c.workspaces),
                 ),
                 t.accent,
-            );
-            revealed_card(
+                *filter == Filter::All,
+            ) {
+                *filter = Filter::All;
+            }
+            if filter_card(
                 ui,
                 stagger(reveal, 1, 4, 0.14),
                 IconName::FileDiff,
@@ -224,20 +334,30 @@ fn summary(ui: &mut Ui<'_>, data: &Data, compact: bool, lang: Lang) {
                     format_args!("{} changed files", c.edits),
                 ),
                 t.warning,
-            );
-            revealed_card(
+                *filter == Filter::Dirty,
+            ) {
+                *filter = Filter::Dirty;
+            }
+            if filter_card(
                 ui,
                 stagger(reveal, 2, 4, 0.14),
                 IconName::GitCompare,
-                c.diverged,
-                lang.pick("领先 / 落后", "Ahead / behind"),
+                c.ahead,
+                lang.pick("待推送", "To push"),
                 lang.text(
-                    format_args!("{} 个无上游", c.no_upstream),
-                    format_args!("{} without upstream", c.no_upstream),
+                    format_args!("{} 个待拉取 · {} 个无上游", c.behind, c.no_upstream),
+                    format_args!("{} to pull · {} without upstream", c.behind, c.no_upstream),
                 ),
                 theme::info(&t),
-            );
-            revealed_card(
+                *filter == Filter::Ahead,
+            ) {
+                *filter = if *filter == Filter::Ahead {
+                    Filter::Behind
+                } else {
+                    Filter::Ahead
+                };
+            }
+            if filter_card(
                 ui,
                 stagger(reveal, 3, 4, 0.14),
                 IconName::Alert,
@@ -248,12 +368,37 @@ fn summary(ui: &mut Ui<'_>, data: &Data, compact: bool, lang: Lang) {
                     |path| data::repo_name(path),
                 ),
                 t.danger,
-            );
+                *filter == Filter::Conflicts,
+            ) {
+                *filter = Filter::Conflicts;
+            }
         });
+    ui.row().w_fill().gap(6.0).children(|ui| {
+        for (value, label) in [
+            (Filter::NoUpstream, lang.pick("无上游", "No upstream")),
+            (Filter::InProgress, lang.pick("进行中", "In progress")),
+            (Filter::Missing, lang.pick("路径失效", "Missing")),
+            (Filter::Pinned, lang.pick("已置顶", "Pinned")),
+            (Filter::Behind, lang.pick("待拉取", "To pull")),
+        ] {
+            if ui.button(label).small().ghost().clicked() {
+                *filter = if *filter == value { Filter::All } else { value };
+            }
+        }
+        for workspace in &data.workspaces {
+            let value = Filter::Workspace(workspace.id);
+            if ui.button(workspace.name.as_str()).small().ghost().clicked() {
+                *filter = if *filter == value { Filter::All } else { value };
+            }
+        }
+    });
 }
 
-/// A stat card that fades and rises as its staggered reveal arrives.
-fn revealed_card(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the card adds one filter state to the stat card inputs"
+)]
+fn filter_card(
     ui: &mut Ui<'_>,
     shown: f32,
     icon: IconName,
@@ -261,58 +406,153 @@ fn revealed_card(
     label: &str,
     hint: impl Display,
     color: Color,
-) {
+    active: bool,
+) -> bool {
+    let mut clicked = false;
     ui.column()
         .w_fill()
         .min_w(0.0)
         .opacity(shown)
         .offset(0.0, (1.0 - shown) * 9.0)
-        .children(|ui| stat_card(ui, icon, value, label, hint, color));
+        .children(|ui| {
+            let (_, response) = ui.column().w_fill().children_with_response(|ui| {
+                stat_card(ui, icon, value, label, hint, color);
+            });
+            if active {
+                ui.text(label).text_sm().muted();
+            }
+            clicked = response.clicked();
+        });
+    clicked
 }
 
-/// The sortable, filterable table of every repository.
+fn batch_bar(ui: &mut Ui<'_>, data: &mut Data, rows: &mut BTreeSet<PathBuf>, lang: Lang) {
+    if rows.is_empty() {
+        return;
+    }
+    let selected: Vec<PathBuf> = rows.iter().cloned().collect();
+    let count = selected.len();
+    ui.row()
+        .w_fill()
+        .gap(metrics::GAP_ROW)
+        .items_center()
+        .children(|ui| {
+            ui.text(lang.text(
+                format_args!("已选择 {count} 个仓库"),
+                format_args!("{count} repositories selected"),
+            ))
+            .text_sm()
+            .font_semibold();
+            if ui.button(lang.pick("获取", "Fetch")).small().clicked() {
+                let _ = data.submit(TaskKind::Fetch, selected.clone());
+            }
+            if ui.button(lang.pick("拉取", "Pull")).small().clicked() {
+                ui.open_dialog("batch-pull");
+            }
+            if ui
+                .button(lang.pick("拉取全部", "Pull all"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                let _ = data.submit(TaskKind::Pull, data.repo_paths());
+            }
+            if ui
+                .button(lang.pick("切换分支", "Switch branch"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.open_dialog("batch-branch");
+            }
+            if ui
+                .button(lang.pick("新建分支", "Create branch"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.open_dialog("batch-create");
+            }
+            if ui
+                .button(lang.pick("创建标签", "Create tag"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                ui.open_dialog("batch-tag");
+            }
+            ui.spacer();
+            if ui
+                .button(lang.pick("取消选择", "Clear selection"))
+                .small()
+                .ghost()
+                .clicked()
+            {
+                rows.clear();
+            }
+        });
+}
+
+fn visible_repositories(
+    data: &Data,
+    search: &str,
+    filter: Filter,
+    sort: Option<Sort>,
+) -> Vec<PathBuf> {
+    let query = search.trim().to_lowercase();
+    let mut visible = data.repo_paths();
+    visible.retain(|path| {
+        if !matches_filter(data, path, filter) {
+            return false;
+        }
+        if query.is_empty() {
+            return true;
+        }
+        let snapshot = data.snapshots.get(path);
+        let branch = snapshot.map(|snapshot| snapshot.head.label());
+        let commit = snapshot.and_then(|snapshot| {
+            snapshot
+                .last_commit
+                .as_ref()
+                .map(|commit| commit.summary.as_str())
+        });
+        [
+            Some(data::repo_name(path).as_str()),
+            Some(data::display_path(path).as_str()),
+            branch.as_deref(),
+            commit,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| field.to_lowercase().contains(&query))
+    });
+    visible.sort_by(|a, b| {
+        data.pinned
+            .contains(b)
+            .cmp(&data.pinned.contains(a))
+            .then_with(|| {
+                sort.map_or(std::cmp::Ordering::Equal, |sort| {
+                    sort.order(compare(data, sort.column, a, b))
+                })
+            })
+    });
+    visible
+}
+
 fn table(
     ui: &mut Ui<'_>,
-    rows: &mut BTreeSet<usize>,
+    rows: &mut BTreeSet<PathBuf>,
     sort: &mut Option<Sort>,
-    search: &str,
+    visible: &[PathBuf],
     data: &Data,
     open: &Cell<Option<PathBuf>>,
     lang: Lang,
 ) {
-    let query = search.trim().to_lowercase();
-    let paths = data.repo_paths();
-    let mut visible: Vec<&PathBuf> = paths
+    if data
+        .workspaces
         .iter()
-        .filter(|path| {
-            if query.is_empty() {
-                return true;
-            }
-            let snapshot = data.snapshots.get(*path);
-            let branch = snapshot.map(|snapshot| snapshot.head.label());
-            let commit = snapshot
-                .and_then(|snapshot| snapshot.last_commit.as_ref())
-                .map(|commit| commit.summary.clone());
-            [
-                Some(data::repo_name(path)),
-                Some(data::display_path(path)),
-                branch,
-                commit,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|field| field.to_lowercase().contains(&query))
-        })
-        .collect();
-    // Pinned repositories lead; the column sort orders the rest.
-    visible.sort_by(|a, b| {
-        let pinned = data.pinned.contains(*b).cmp(&data.pinned.contains(*a));
-        pinned.then_with(|| match sort {
-            Some(sort) => sort.order(compare(data, sort.column, a, b)),
-            None => std::cmp::Ordering::Equal,
-        })
-    });
-    if data.workspaces.is_empty() || paths.is_empty() {
+        .all(|workspace| workspace.repos.is_empty())
+    {
         ui.column().fill().center().children(|ui| {
             ui.empty(lang.pick("还没有仓库", "No repositories yet"))
                 .icon(IconName::Folders)
@@ -378,15 +618,21 @@ fn table(
             .sortable(),
         TableColumn::new(lang.pick("状态", "Status")).w(COL_STATUS),
     ];
+    let mut index_sel: BTreeSet<usize> = visible
+        .iter()
+        .enumerate()
+        .filter(|(_, path)| rows.contains(*path))
+        .map(|(index, _)| index)
+        .collect();
     let response = ui
         .table(&columns, visible.len())
         .row_height(metrics::ROW_TABLE)
         .scrollbar(Scrollbar::Auto)
         .h_fill()
-        .selection(rows)
+        .selection(&mut index_sel)
         .sort(sort)
         .show(|row, index| {
-            let path = visible[index];
+            let path = &visible[index];
             let snapshot = data.snapshots.get(path);
             row.cell(|ui| repo_cell(ui, path, data));
             row.cell(|ui| branch_cell(ui, snapshot, lang));
@@ -395,11 +641,171 @@ fn table(
             row.cell(|ui| commit_cell(ui, snapshot, lang));
             row.cell(|ui| status_cell(ui, path, snapshot, data, lang));
         });
+    rows.clear();
+    for index in index_sel {
+        if let Some(path) = visible.get(index) {
+            rows.insert(path.clone());
+        }
+    }
     if let Some(index) = response.activated()
         && let Some(path) = visible.get(index)
     {
-        open.set(Some((*path).clone()));
+        open.set(Some(path.clone()));
     }
+}
+
+fn matches_filter(data: &Data, path: &Path, filter: Filter) -> bool {
+    match filter {
+        Filter::All => true,
+        Filter::Dirty => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.counts.is_dirty()),
+        Filter::Ahead => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.ahead.is_some_and(|n| n > 0)),
+        Filter::Behind => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.behind.is_some_and(|n| n > 0)),
+        Filter::Conflicts => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.counts.conflicted > 0),
+        Filter::NoUpstream => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.ahead.is_none()),
+        Filter::InProgress => data
+            .snapshots
+            .get(path)
+            .is_some_and(|snapshot| snapshot.state.marker().is_some()),
+        Filter::Missing => data.scan_errors.contains_key(path),
+        Filter::Pinned => data.pinned.contains(path),
+        Filter::Workspace(id) => data
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+            .is_some_and(|workspace| workspace.repos.iter().any(|repo| repo == path)),
+    }
+}
+
+fn batch_dialogs(ui: &mut Ui<'_>, data: &mut Data, rows: &BTreeSet<PathBuf>, lang: Lang) {
+    let selected: Vec<PathBuf> = rows.iter().cloned().collect();
+    ui.dialog("batch-pull")
+        .title(lang.pick("批量拉取", "Batch pull"))
+        .children(|ui| {
+            let mut ready = 0usize;
+            let mut dirty = 0usize;
+            let mut no_upstream = 0usize;
+            for path in &selected {
+                match data.snapshots.get(path) {
+                    Some(snapshot)
+                        if snapshot.counts.is_dirty() || snapshot.state.marker().is_some() =>
+                    {
+                        dirty += 1;
+                    }
+                    Some(snapshot) if snapshot.ahead.is_none() => no_upstream += 1,
+                    Some(_) => ready += 1,
+                    None => {}
+                }
+            }
+            ui.text(lang.text(
+                format_args!("可更新 {ready} · 有改动 {dirty} · 无上游 {no_upstream}"),
+                format_args!("{ready} can update · {dirty} dirty · {no_upstream} without upstream"),
+            ));
+            if ui
+                .button(lang.text(
+                    format_args!("拉取 {ready} 个仓库"),
+                    format_args!("Pull {ready} repositories"),
+                ))
+                .primary()
+                .disabled(ready == 0)
+                .clicked()
+            {
+                let targets: Vec<_> = selected
+                    .iter()
+                    .filter(|path| {
+                        data.snapshots.get(*path).is_some_and(|snapshot| {
+                            !snapshot.counts.is_dirty()
+                                && snapshot.state.marker().is_none()
+                                && snapshot.ahead.is_some()
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                let _ = data.submit(TaskKind::Pull, targets);
+                ui.close_dialog("batch-pull");
+            }
+        });
+    ui.dialog("batch-branch")
+        .title(lang.pick("批量切换分支", "Switch branch in selected repositories"))
+        .children(|ui| {
+            ui.text_input(&mut data.batch_branch)
+                .placeholder(lang.pick("分支名", "Branch name"))
+                .w_fill();
+            if ui
+                .button(lang.pick("切换", "Switch"))
+                .primary()
+                .disabled(data.batch_branch.trim().is_empty())
+                .clicked()
+            {
+                let _ = data.submit(
+                    TaskKind::SwitchBranch {
+                        name: data.batch_branch.trim().to_owned(),
+                        create_from: None,
+                    },
+                    selected.clone(),
+                );
+                ui.close_dialog("batch-branch");
+            }
+        });
+    ui.dialog("batch-create")
+        .title(lang.pick("批量新建分支", "Create a branch in selected repositories"))
+        .children(|ui| {
+            ui.text_input(&mut data.batch_create)
+                .placeholder(lang.pick("分支名", "Branch name"))
+                .w_fill();
+            if ui
+                .button(lang.pick("创建", "Create"))
+                .primary()
+                .disabled(data.batch_create.trim().is_empty())
+                .clicked()
+            {
+                let _ = data.submit(
+                    TaskKind::CreateBranch {
+                        name: data.batch_create.trim().to_owned(),
+                        start: String::new(),
+                    },
+                    selected.clone(),
+                );
+                ui.close_dialog("batch-create");
+            }
+        });
+    ui.dialog("batch-tag")
+        .title(lang.pick("批量创建标签", "Create a tag in selected repositories"))
+        .children(|ui| {
+            ui.text_input(&mut data.batch_tag)
+                .placeholder(lang.pick("标签名", "Tag name"))
+                .w_fill();
+            if ui
+                .button(lang.pick("创建", "Create"))
+                .primary()
+                .disabled(data.batch_tag.trim().is_empty())
+                .clicked()
+            {
+                let _ = data.submit(
+                    TaskKind::CreateTag {
+                        name: data.batch_tag.trim().to_owned(),
+                        message: None,
+                        target: None,
+                    },
+                    selected.clone(),
+                );
+                ui.close_dialog("batch-tag");
+            }
+        });
 }
 
 /// The sort of one column: 0 name, 1 branch, 2 changes, 4 last commit.
@@ -586,8 +992,17 @@ fn status_cell(
     lang: Lang,
 ) {
     let t = ui.theme();
-    if data.scan_errors.contains_key(path) {
-        chip(ui, lang.pick("路径失效", "Path missing"), t.danger);
+    if let Some(err) = data.scan_errors.get(path) {
+        let label = if err.contains("does not exist") || err.contains("missing") {
+            lang.pick("路径失效", "Path missing")
+        } else if err.contains("not a git repository") {
+            lang.pick("不是仓库", "Not a repository")
+        } else if err.contains("Permission") || err.contains("permission") {
+            lang.pick("无权限", "Permission denied")
+        } else {
+            lang.pick("读取失败", "Read failed")
+        };
+        chip(ui, label, t.danger);
         return;
     }
     let Some(snapshot) = snapshot else {

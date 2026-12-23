@@ -224,6 +224,7 @@ enum Drop {
 }
 
 /// One workspace as the tree draws it, snapshotted before layout.
+#[derive(Clone)]
 struct Row {
     id: u64,
     name: String,
@@ -233,11 +234,14 @@ struct Row {
     repos: Vec<RepoRow>,
 }
 
+#[derive(Clone)]
 struct RepoRow {
     path: PathBuf,
     name: String,
-    dirs: Vec<String>,
+    dirs: Vec<(String, Vec<String>)>,
     pinned: bool,
+    dirty: bool,
+    missing: bool,
 }
 
 /// The sidebar: the workspaces, the repositories in them and the directories
@@ -258,30 +262,62 @@ pub(super) fn sidebar(
     let strip = chrome::strip_height(ui);
     // Snapshot the tree before layout: the drop application below needs the
     // data mutably while the rows are still on screen.
-    let mut rows: Vec<Row> = data
-        .workspaces
-        .iter()
-        .map(|workspace| Row {
-            id: workspace.id,
-            name: workspace.name.clone(),
-            icon: workspace.icon,
-            color: workspace.color,
-            bitmap: None,
-            repos: workspace
-                .repos
+    let cache_key = format!(
+        "{}|{}|{}|{}|{:?}",
+        data.workspaces.len(),
+        data.snapshots.len(),
+        data.scan_errors.len(),
+        data.hide_repo_dirs,
+        data.last_refresh
+    );
+    let mut rows = ui.local_mut(
+        ("sidebar-rows", cache_key.as_str()),
+        || {
+            data.workspaces
                 .iter()
-                .map(|path| RepoRow {
-                    path: path.clone(),
-                    name: data::repo_name(path),
-                    dirs: Vec::new(),
-                    pinned: data.pinned.contains(path),
+                .map(|workspace| Row {
+                    id: workspace.id,
+                    name: workspace.name.clone(),
+                    icon: workspace.icon,
+                    color: workspace.color,
+                    bitmap: None,
+                    repos: workspace
+                        .repos
+                        .iter()
+                        .map(|path| RepoRow {
+                            path: path.clone(),
+                            name: data::repo_name(path),
+                            dirs: Vec::new(),
+                            pinned: data.pinned.contains(path),
+                            dirty: data
+                                .snapshots
+                                .get(path)
+                                .is_some_and(|snapshot| snapshot.counts.is_dirty()),
+                            missing: data.scan_errors.contains_key(path),
+                        })
+                        .collect(),
                 })
-                .collect(),
-        })
-        .collect();
+                .collect::<Vec<_>>()
+        },
+        |cached| cached.clone(),
+    );
     for row in &mut rows {
         for repo in &mut row.repos {
-            repo.dirs = data.repo_dirs(&repo.path);
+            repo.dirs = if data.hide_repo_dirs {
+                Vec::new()
+            } else {
+                data.repo_dirs(&repo.path)
+                    .into_iter()
+                    .map(|dir| {
+                        let nested = if data.sample {
+                            Vec::new()
+                        } else {
+                            data.nested_dirs(&repo.path, &dir)
+                        };
+                        (dir, nested)
+                    })
+                    .collect()
+            };
         }
         row.bitmap = Some(category_bitmap(ui, row.id, row.icon, row.color));
     }
@@ -340,6 +376,23 @@ pub(super) fn sidebar(
                     .mx(14.0)
                     .mb(4.0);
                 ui.spacer();
+                let hide_label = if data.hide_repo_dirs {
+                    lang.pick("显示仓库目录", "Show repository folders")
+                } else {
+                    lang.pick("隐藏仓库目录", "Hide repository folders")
+                };
+                if ui
+                    .button(hide_label)
+                    .icon(IconName::Folder)
+                    .icon_only()
+                    .small()
+                    .w(metrics::SIDEBAR_HEADING_H)
+                    .ghost()
+                    .tooltip(hide_label)
+                    .clicked()
+                {
+                    data.set_hide_repo_dirs(!data.hide_repo_dirs);
+                }
                 ui.button(lang.pick("添加分类", "Add category"))
                     .icon(IconName::Plus)
                     .icon_only()
@@ -391,9 +444,15 @@ enum TreeAction {
     CustomColor(u64),
     AddRepo(u64),
     RefreshCategory(u64),
+    FetchCategory(u64),
+    PullCategory(u64),
     RefreshRepo(PathBuf),
     MoveRepo(PathBuf, u64),
     TogglePin(PathBuf),
+    RemoveRepo(PathBuf),
+    RelocateRepo(PathBuf),
+    DeleteCategory(u64),
+    OpenTerminal(PathBuf),
 }
 
 fn apply_tree_action(
@@ -429,6 +488,18 @@ fn apply_tree_action(
             drafts.adding_repo_to = Some(id);
             ui.show_file_dialog(ADD_TO_CATEGORY, FileDialog::open_folder());
         }
+        TreeAction::FetchCategory(id) => {
+            if let Some(index) = data.workspace_index(id) {
+                let repos = data.workspaces[index].repos.clone();
+                let _ = data.submit(elk_core::model::TaskKind::Fetch, repos);
+            }
+        }
+        TreeAction::PullCategory(id) => {
+            if let Some(index) = data.workspace_index(id) {
+                let repos = data.workspaces[index].repos.clone();
+                let _ = data.submit(elk_core::model::TaskKind::Pull, repos);
+            }
+        }
         TreeAction::RefreshCategory(id) => {
             if let Some(index) = data.workspace_index(id) {
                 for path in data.workspaces[index].repos.clone() {
@@ -446,6 +517,31 @@ fn apply_tree_action(
                 .description(data::repo_name(&path));
         }
         TreeAction::MoveRepo(path, id) => data.place_repo(&path, id, usize::MAX),
+        TreeAction::RemoveRepo(path) => {
+            data.remove_repo(&path);
+            ui.toast(lang.pick(
+                "已从工作区移除仓库",
+                "Repository removed from the workspace",
+            ))
+            .description(data::repo_name(&path));
+        }
+        TreeAction::RelocateRepo(path) => {
+            drafts.adding_repo_to = None;
+            drafts.draft = path.to_string_lossy().into_owned();
+            ui.show_file_dialog("relocate-repo", FileDialog::open_folder());
+        }
+        TreeAction::DeleteCategory(id) => {
+            data.delete_workspace(id);
+        }
+        TreeAction::OpenTerminal(path) => {
+            if !data.open_in_terminal(&path) {
+                ui.toast(lang.pick(
+                    "还没有配置终端：设置 → 外部工具。",
+                    "No terminal configured yet: Settings → External tools.",
+                ))
+                .warning();
+            }
+        }
         TreeAction::TogglePin(path) => {
             if let Err(err) = data.toggle_pin(&path) {
                 tracing::warn!(path = %path.display(), "dashboard pin: {err}");
@@ -458,6 +554,30 @@ fn apply_tree_action(
 
 /// The result can arrive after the sidebar has been collapsed.
 pub(super) fn finish_add_repo(ui: &mut Ui<'_>, data: &mut Data, drafts: &mut Drafts, lang: Lang) {
+    if let Some(FileDialogOutcome::Chosen([path])) = ui.file_dialog_outcome("export-workspaces") {
+        if let Err(err) = data.export_workspaces(path) {
+            ui.toast(err).danger();
+        }
+        return;
+    }
+    if let Some(FileDialogOutcome::Chosen([path])) = ui.file_dialog_outcome("import-workspaces") {
+        data.import_workspaces(path);
+        return;
+    }
+    if let Some(FileDialogOutcome::Chosen([path])) = ui.file_dialog_outcome("relocate-repo") {
+        let old = PathBuf::from(drafts.draft.clone());
+        if elk_core::read::open_repo(path).is_ok() {
+            data.relocate_repo(&old, path.clone());
+        } else {
+            ui.toast(lang.pick(
+                "所选目录不是 Git 仓库",
+                "The selected folder is not a Git repository",
+            ))
+            .warning();
+        }
+        drafts.draft.clear();
+        return;
+    }
     let Some(outcome) = ui.file_dialog_outcome(ADD_TO_CATEGORY) else {
         return;
     };
@@ -507,8 +627,9 @@ fn workspace_tree(
                 .bitmap
                 .clone()
                 .unwrap_or_else(|| tinted_icon(icon, color));
+            let title = format!("{} ({})", row.name, row.repos.len());
             let response = tree
-                .item(Node::Workspace(id), row.name.as_str())
+                .item(Node::Workspace(id), title.as_str())
                 .icon(&bitmap)
                 .default_open(true)
                 .children(|tree| {
@@ -519,15 +640,46 @@ fn workspace_tree(
                         } else {
                             IconName::Folder
                         };
+                        let label = if repo.missing {
+                            format!("{} !", repo.name)
+                        } else if repo.dirty {
+                            format!("{} •", repo.name)
+                        } else {
+                            repo.name.clone()
+                        };
                         let response = tree
-                            .item(Node::Repo(path.clone()), repo.name.as_str())
+                            .item(Node::Repo(path.clone()), label.as_str())
                             .icon(icon)
                             .children(|tree| {
-                                for dir in &repo.dirs {
+                                for (dir, nested) in &repo.dirs {
                                     let response = tree
                                         .item(Node::Dir(path.clone(), dir.clone()), dir.as_str())
                                         .icon(IconName::Folder)
-                                        .show();
+                                        .children(|tree| {
+                                            for child in nested {
+                                                let nested_path = format!("{dir}/{child}");
+                                                let nested_response = tree
+                                                    .item(
+                                                        Node::Dir(
+                                                            path.clone(),
+                                                            nested_path.clone(),
+                                                        ),
+                                                        child.as_str(),
+                                                    )
+                                                    .icon(IconName::Folder)
+                                                    .show();
+                                                if nested_response.changed() {
+                                                    picked.set(Some(Pick::Repo(path.clone())));
+                                                }
+                                                directory_menu(
+                                                    tree.ui(),
+                                                    &nested_response,
+                                                    path,
+                                                    &nested_path,
+                                                    lang,
+                                                );
+                                            }
+                                        });
                                     if response.changed() {
                                         picked.set(Some(Pick::Repo(path.clone())));
                                     }
@@ -711,6 +863,18 @@ fn offer_category_menu(ui: &mut Ui<'_>, response: &Response, lang: Lang) {
         {
             ui.open_dialog(NEW_CATEGORY);
         }
+        if ui
+            .menu_item(lang.pick("导出工作区…", "Export workspaces…"))
+            .clicked()
+        {
+            ui.show_file_dialog("export-workspaces", FileDialog::save_file());
+        }
+        if ui
+            .menu_item(lang.pick("导入工作区…", "Import workspaces…"))
+            .clicked()
+        {
+            ui.show_file_dialog("import-workspaces", FileDialog::open_file());
+        }
     });
 }
 
@@ -739,6 +903,28 @@ fn category_menu(
             .clicked()
         {
             edits.set(Some(TreeAction::RefreshCategory(id)));
+        }
+        if ui
+            .menu_item(lang.pick("获取分类仓库", "Fetch category repositories"))
+            .disabled(row.repos.is_empty())
+            .clicked()
+        {
+            edits.set(Some(TreeAction::FetchCategory(id)));
+        }
+        if ui
+            .menu_item(lang.pick("拉取分类仓库", "Pull category repositories"))
+            .disabled(row.repos.is_empty())
+            .clicked()
+        {
+            edits.set(Some(TreeAction::PullCategory(id)));
+        }
+        if ui
+            .menu_item(lang.pick("删除分类", "Delete category"))
+            .icon(IconName::Close)
+            .danger()
+            .clicked()
+        {
+            edits.set(Some(TreeAction::DeleteCategory(id)));
         }
         ui.menu_separator();
         if ui
@@ -836,6 +1022,29 @@ fn repository_menu(
             .clicked()
         {
             edits.set(Some(TreeAction::TogglePin(repo.path.clone())));
+        }
+        if ui
+            .menu_item(lang.pick("在终端中打开", "Open in terminal"))
+            .icon(IconName::Terminal)
+            .clicked()
+        {
+            edits.set(Some(TreeAction::OpenTerminal(repo.path.clone())));
+        }
+        if ui
+            .menu_item(lang.pick("重新定位…", "Relocate…"))
+            .icon(IconName::FolderOpen)
+            .clicked()
+        {
+            edits.set(Some(TreeAction::RelocateRepo(repo.path.clone())));
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item(lang.pick("从工作区移除", "Remove from workspace"))
+            .icon(IconName::Close)
+            .danger()
+            .clicked()
+        {
+            edits.set(Some(TreeAction::RemoveRepo(repo.path.clone())));
         }
         if categories.len() > 1 {
             ui.submenu(lang.pick("移动到分类", "Move to category"))
