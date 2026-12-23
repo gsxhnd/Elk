@@ -71,6 +71,8 @@ pub struct UiConfig {
     pub density: String,
     /// Turn the interface's animations off.
     pub reduce_motion: bool,
+    /// Allow the main window to show the desktop through its gaps and translucent panes on macOS.
+    pub window_transparency: bool,
     /// Opacity of the sidebar tint, from 0.0 (clear) to 1.0 (opaque).
     pub glass_opacity: f64,
     /// macOS backdrop material underneath the sidebar tint.
@@ -94,6 +96,7 @@ impl Default for UiConfig {
             corner_radius: 9.0,
             density: "default".to_string(),
             reduce_motion: false,
+            window_transparency: true,
             glass_opacity: 0.8,
             glass_material: GlassMaterial::default(),
             status_bar_opacity: 1.0,
@@ -351,6 +354,7 @@ mod tests {
         config.ui.corner_radius = 4.0;
         config.ui.density = "compact".to_string();
         config.ui.reduce_motion = true;
+        config.ui.window_transparency = false;
         config.ui.glass_opacity = 0.65;
         config.ui.glass_material = GlassMaterial::Sidebar;
         config.ui.status_bar_opacity = 0.55;
@@ -380,6 +384,7 @@ mod tests {
 
         let loaded = store.load_config().unwrap();
         assert_eq!(loaded.ui.theme, "ocean");
+        assert!(loaded.ui.window_transparency);
         assert!(loaded.shortcuts.is_empty());
     }
 

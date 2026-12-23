@@ -4,7 +4,7 @@
 //! Each scene is drawn into a transparent target and composited over a soft
 //! backdrop, the way the real window sits on the frosted glass. `--gap`,
 //! `--pane-gap` and `--radius` preview the block spacing, pane spacing and
-//! corner radius settings.
+//! corner radius settings. `--opaque` previews the solid window background.
 
 #[allow(
     dead_code,
@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut block_gap = 8.0_f64;
     let mut corner_radius = 9.0_f64;
     let mut pane_gap = 4.0_f64;
+    let mut window_transparency = true;
     let mut only: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -88,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--gap" => block_gap = args.next().ok_or("--gap needs a number")?.parse()?,
             "--radius" => corner_radius = args.next().ok_or("--radius needs a number")?.parse()?,
             "--pane-gap" => pane_gap = args.next().ok_or("--pane-gap needs a number")?.parse()?,
+            "--opaque" => window_transparency = false,
             "--only" => only = Some(args.next().ok_or("--only needs a scene name")?),
             other => dir = PathBuf::from(other),
         }
@@ -166,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             block_gap,
             corner_radius,
             pane_gap,
+            window_transparency,
             ..UiConfig::default()
         };
         // The palette as the settings tune it, so the panes round as configured.

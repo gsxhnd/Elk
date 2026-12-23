@@ -262,12 +262,24 @@ pub fn shell(
     let picked = Cell::new(None::<Pick>);
 
     let chrome_fill = theme::chrome(&t);
+    let transparent = cfg!(target_os = "macos") && config.window_transparency;
+    let (sidebar_opacity, status_opacity) = if transparent {
+        (
+            config.glass_opacity as f32,
+            config.status_bar_opacity as f32,
+        )
+    } else {
+        (1.0, 1.0)
+    };
     // One gap around the window and between the panes, so the sidebar, the
     // main column and the status bar can each round all four corners.
     let gap = (config.pane_gap as f32).clamp(0.0, PANE_GAP_MAX);
     let shell = ui.column().fill().p(gap).gap(gap);
-    let shell = if cfg!(target_os = "macos") {
+    let shell = if transparent {
         shell
+    } else if cfg!(target_os = "macos") {
+        // Keep the seams visible against the status bar, which is chrome-colored.
+        shell.bg(chrome_fill.mix(t.border, 0.5))
     } else {
         shell.bg(chrome_fill)
     };
@@ -299,7 +311,7 @@ pub fn shell(
                             .overflow_hidden(),
                     )
                     .children(|ui| {
-                        ui.container(island(&t, config.glass_opacity as f32))
+                        ui.container(island(&t, sidebar_opacity))
                             .w(if settled {
                                 Sizing::FILL
                             } else {
@@ -351,7 +363,7 @@ pub fn shell(
             // The sidebar's own rectangle: inset by the shell's padding, and as
             // tall as the stack above the status bar and its gap.
             let height = ui.window_size().1 - metrics::ROW_STATUS * t.text_scale - gap * 3.0;
-            (visible > 0.0 && height > 0.0)
+            (transparent && visible > 0.0 && height > 0.0)
                 .then(|| (Rect::new(gap, gap, visible, height), progress))
         });
         if let Some(pick) = picked.take() {
@@ -365,13 +377,7 @@ pub fn shell(
                 }
             }
         }
-        status_bar(
-            ui,
-            main.data,
-            spacing,
-            config.status_bar_opacity as f32,
-            lang,
-        );
+        status_bar(ui, main.data, spacing, status_opacity, lang);
         backdrop
     })
 }
@@ -716,6 +722,53 @@ mod interaction {
     fn a_narrow_pane_gap_keeps_the_panes_apart() {
         // Below the divider's 5 px grab area the panes still do not touch.
         panes_at_gap(2.0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn switching_window_transparency_fills_the_gaps_and_restores_the_backdrop() {
+        let mut app = Harness {
+            state: ShellState::sample(),
+            data: Data::sample(),
+            config: UiConfig {
+                glass_opacity: 0.5,
+                status_bar_opacity: 0.5,
+                ..UiConfig::default()
+            },
+        };
+        let mut theme = crate::theme::light();
+        theme.motion = 0.0;
+        let mut ctx = Context::new(theme);
+        let mut target = Offscreen::new_transparent(1180.0, 760.0, 1.0).unwrap();
+        let pixel = |snapshot: &cpui::Snapshot, x: usize, y: usize| {
+            snapshot.pixels[y * snapshot.width as usize + x]
+        };
+        let gaps = [(1, 1), (209, 300), (600, 726)];
+
+        ctx.frame(&mut target, &mut app);
+        let transparent = target.snapshot();
+        for (x, y) in gaps {
+            assert_eq!(pixel(transparent, x, y) >> 24, 0);
+        }
+        let pane_pixels = [(100, 300), (600, 742)];
+        let before = pane_pixels.map(|(x, y)| pixel(transparent, x, y));
+
+        app.config.window_transparency = false;
+        ctx.frame(&mut target, &mut app);
+        let opaque = target.snapshot();
+        assert!(opaque.pixels.iter().all(|pixel| pixel >> 24 == 255));
+        for (x, y) in gaps {
+            assert_eq!(pixel(opaque, x, y), pixel(opaque, 1, 1));
+        }
+        assert_ne!(pixel(opaque, 600, 742), pixel(opaque, 1, 1));
+
+        app.config.window_transparency = true;
+        ctx.frame(&mut target, &mut app);
+        let restored = target.snapshot();
+        for (x, y) in gaps {
+            assert_eq!(pixel(restored, x, y) >> 24, 0);
+        }
+        assert_eq!(pane_pixels.map(|(x, y)| pixel(restored, x, y)), before);
     }
 
     #[test]

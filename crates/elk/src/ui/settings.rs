@@ -337,8 +337,6 @@ fn about(ui: &mut Ui<'_>, lang: Lang, query: &str) -> bool {
     true
 }
 
-/// The palette and everything that shapes the interface: the accent, the text
-/// size, the corners, the density, the motion, the frosted glass and the gaps.
 fn appearance(
     ui: &mut Ui<'_>,
     config: &mut AppConfig,
@@ -346,120 +344,55 @@ fn appearance(
     lang: Lang,
     query: &str,
 ) -> (bool, bool) {
-    let theme_words = [
-        "主题",
-        "Theme",
-        "外观",
-        "Appearance",
-        "跟随系统",
-        "System",
-        "浅色",
-        "Light",
-        "深色",
-        "Dark",
-        "海洋蓝",
-        "Ocean",
-        "雾紫",
-        "Lavender",
-        "纸色",
-        "Paper",
-        "墨色",
-        "Ink",
-        "暮色",
-        "Dusk",
-    ];
-    let accent_words = [
-        "强调色",
-        "Accent",
-        "外观",
-        "Appearance",
-        "主题色",
-        "高亮色",
-        "自定义颜色",
-        "Custom color",
-    ];
-    let font_words = [
-        "字体大小",
-        "Text size",
-        "外观",
-        "Appearance",
-        "字体",
-        "Font",
-        "字号",
-    ];
-    let radius_words = ["圆角", "Corner radius", "外观", "Appearance", "圆角半径"];
-    let density_words = [
-        "界面密度",
-        "Density",
-        "外观",
-        "Appearance",
-        "紧凑",
-        "Compact",
-        "宽松",
-        "Roomy",
-    ];
-    let motion_words = [
-        "减少动画",
-        "Reduce motion",
-        "外观",
-        "Appearance",
-        "动画",
-        "Motion",
-    ];
-    let glass_words = [
-        "毛玻璃透明度",
-        "Frosted glass",
-        "外观",
-        "Appearance",
-        "毛玻璃",
-        "模糊",
-        "Blur",
-        "侧栏",
-        "Sidebar",
-    ];
-    let status_opacity_words = [
-        "底部状态栏不透明度",
-        "底部透明度",
-        "Status bar opacity",
-        "Footer opacity",
-        "外观",
-        "Appearance",
-    ];
-    let gap_words = ["块间距", "Block spacing", "外观", "Appearance", "间距"];
-    let pane_gap_words = [
-        "面板间距",
-        "Pane spacing",
-        "外观",
-        "Appearance",
-        "间距",
-        "缝隙",
-        "Gap",
-    ];
-    let show_theme = matches_query(query, &theme_words);
-    let show_accent = matches_query(query, &accent_words);
-    let show_font = matches_query(query, &font_words);
-    let show_radius = matches_query(query, &radius_words);
-    let show_density = matches_query(query, &density_words);
-    let show_motion = matches_query(query, &motion_words);
-    let show_glass = matches_query(query, &glass_words);
-    let show_status_opacity = matches_query(query, &status_opacity_words);
-    let show_gap = matches_query(query, &gap_words);
-    let show_pane_gap = matches_query(query, &pane_gap_words);
-    if !show_theme
-        && !show_accent
-        && !show_font
-        && !show_radius
-        && !show_density
-        && !show_motion
-        && !show_glass
-        && !show_status_opacity
-        && !show_gap
-        && !show_pane_gap
-    {
+    let query = if matches_query(query, &["外观", "Appearance"]) {
+        ""
+    } else {
+        query
+    };
+    let mut shown = false;
+    let mut changed = false;
+    for (group_shown, group_changed) in [
+        appearance_colors(ui, config, choice, lang, query),
+        appearance_window(ui, config, lang, query),
+        appearance_layout(ui, config, lang, query),
+        appearance_motion(ui, config, lang, query),
+    ] {
+        shown |= group_shown;
+        changed |= group_changed;
+    }
+    (shown, changed)
+}
+
+fn appearance_colors(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    choice: &mut ThemeChoice,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
+    let all = matches_query(query, &["主题与颜色", "Theme and colors"]);
+    let show_theme = all
+        || matches_query(query, &["主题", "Color theme"])
+        || ThemeChoice::ALL
+            .into_iter()
+            .any(|option| matches_query(query, &[option.label(Lang::Zh), option.label(Lang::En)]));
+    let show_accent = all
+        || matches_query(
+            query,
+            &[
+                "强调色",
+                "Accent color",
+                "主题色",
+                "高亮色",
+                "自定义颜色",
+                "Custom color",
+            ],
+        );
+    if !show_theme && !show_accent {
         return (false, false);
     }
 
-    settings_heading(ui, lang.pick("外观", "Appearance"));
+    settings_heading(ui, lang.pick("主题与颜色", "Theme and colors"));
     let mut changed = false;
     if show_theme {
         let previous = ThemeChoice::from_config(&config.ui.theme);
@@ -473,12 +406,9 @@ fn appearance(
             .pb(8.0)
             .children(|ui| {
                 ui.text(lang.pick("主题", "Color theme")).font_medium();
-                ui.text(lang.pick(
-                    "自定义主题与窗口背景。",
-                    "Choose a palette and tune the window backdrop.",
-                ))
-                .text_sm()
-                .muted();
+                ui.text(lang.pick("选择界面配色。", "Choose a palette for the interface."))
+                    .text_sm()
+                    .muted();
                 ui.grid_cols(columns).w_fill().gap(6.0).children(|ui| {
                     for option in ThemeChoice::ALL {
                         let selected = *choice == option;
@@ -577,6 +507,181 @@ fn appearance(
             },
         );
     }
+    (true, changed)
+}
+
+fn appearance_window(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
+    let all = matches_query(query, &["窗口与透明度", "Window and transparency"]);
+    let show_transparency = all
+        || matches_query(
+            query,
+            &[
+                "窗口透明效果",
+                "Window transparency",
+                "不透明",
+                "Opaque",
+                "缝隙",
+                "Gap",
+            ],
+        );
+    let show_tint = all
+        || matches_query(
+            query,
+            &[
+                "侧栏底色不透明度",
+                "Sidebar tint opacity",
+                "毛玻璃透明度",
+                "Frosted glass",
+            ],
+        );
+    let mac = cfg!(target_os = "macos");
+    let show_blur = mac
+        && (all
+            || matches_query(
+                query,
+                &[
+                    "侧栏背景模糊",
+                    "Sidebar backdrop blur",
+                    "毛玻璃",
+                    "Frosted glass",
+                ],
+            ));
+    let show_status_opacity = all
+        || matches_query(
+            query,
+            &[
+                "底部状态栏不透明度",
+                "底部透明度",
+                "Status bar opacity",
+                "Footer opacity",
+            ],
+        );
+    if !show_transparency && !show_tint && !show_blur && !show_status_opacity {
+        return (false, false);
+    }
+
+    settings_heading(ui, lang.pick("窗口与透明度", "Window and transparency"));
+    let mut changed = false;
+    let opaque_platform = lang.pick(
+        "当前平台使用不透明的窗口背景。",
+        "This platform uses an opaque window background.",
+    );
+    if show_transparency {
+        let label = lang.pick("窗口透明效果", "Window transparency");
+        settings_row(
+            ui,
+            label,
+            if mac {
+                lang.pick(
+                    "关闭后，面板与缝隙使用实色背景。",
+                    "Turn off for solid panes and gaps.",
+                )
+            } else {
+                opaque_platform
+            },
+            |ui| {
+                let mut transparent = mac && config.ui.window_transparency;
+                if ui
+                    .switch(&mut transparent, "")
+                    .aria_label(label)
+                    .disabled(!mac)
+                    .changed()
+                {
+                    config.ui.window_transparency = transparent;
+                    changed = true;
+                }
+            },
+        );
+    }
+    let transparent = mac && config.ui.window_transparency;
+    if show_blur {
+        settings_row(
+            ui,
+            lang.pick("侧栏背景模糊", "Sidebar backdrop blur"),
+            lang.pick(
+                "选择 macOS 系统材质，模糊程度由系统控制。",
+                "Choose a macOS material. The system controls its blur radius.",
+            ),
+            |ui| {
+                let options = [
+                    (GlassMaterial::Off, lang.pick("关闭", "Off")),
+                    (
+                        GlassMaterial::Sidebar,
+                        lang.pick("系统侧边栏", "System sidebar"),
+                    ),
+                    (
+                        GlassMaterial::UnderWindowBackground,
+                        lang.pick("窗口底层（默认）", "Under window (default)"),
+                    ),
+                ];
+                changed |= ui
+                    .select(&mut config.ui.glass_material, &options)
+                    .w(172.0)
+                    .disabled(!transparent)
+                    .changed();
+            },
+        );
+    }
+    if show_tint {
+        settings_row(
+            ui,
+            lang.pick("侧栏底色不透明度", "Sidebar tint opacity"),
+            if mac {
+                lang.pick(
+                    "0% 不加底色，100% 完全遮住背后的模糊。",
+                    "0% shows only the backdrop; 100% gives an opaque tint.",
+                )
+            } else {
+                opaque_platform
+            },
+            |ui| changed |= opacity_slider(ui, &mut config.ui.glass_opacity, transparent),
+        );
+    }
+    if show_status_opacity {
+        settings_row(
+            ui,
+            lang.pick("状态栏不透明度", "Status bar opacity"),
+            if mac {
+                lang.pick(
+                    "只调整底部背景。0% 透明，100% 不透明。",
+                    "Changes only the status bar background. 0% clear, 100% opaque.",
+                )
+            } else {
+                opaque_platform
+            },
+            |ui| changed |= opacity_slider(ui, &mut config.ui.status_bar_opacity, transparent),
+        );
+    }
+    (true, changed)
+}
+
+fn appearance_layout(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
+    let all = matches_query(query, &["布局与排版", "Layout and text"]);
+    let show_font = all || matches_query(query, &["字体大小", "Text size", "字体", "Font", "字号"]);
+    let show_density = all
+        || matches_query(
+            query,
+            &["界面密度", "Density", "紧凑", "Compact", "宽松", "Roomy"],
+        );
+    let show_radius = all || matches_query(query, &["圆角", "Corner radius", "圆角半径"]);
+    let show_pane_gap = all || matches_query(query, &["面板间距", "Pane spacing", "缝隙", "Gap"]);
+    let show_gap = all || matches_query(query, &["块间距", "Block spacing"]);
+    if !show_font && !show_density && !show_radius && !show_pane_gap && !show_gap {
+        return (false, false);
+    }
+
+    settings_heading(ui, lang.pick("布局与排版", "Layout and text"));
+    let mut changed = false;
     if show_font {
         settings_row(
             ui,
@@ -589,25 +694,6 @@ fn appearance(
                 let scale = &mut config.ui.font_scale;
                 changed |= ui.slider(scale, 0.8..=1.5).step(0.05).w(148.0).changed();
                 ui.text(format_args!("{:.0}%", *scale * 100.0))
-                    .text_sm()
-                    .mono()
-                    .muted()
-                    .w(44.0);
-            },
-        );
-    }
-    if show_radius {
-        settings_row(
-            ui,
-            lang.pick("圆角", "Corner radius"),
-            lang.pick(
-                "按钮、输入框、卡片与窗口面板的圆角大小，0 到 10 像素。",
-                "How round buttons, inputs, cards and window panes are, 0 to 10 px.",
-            ),
-            |ui| {
-                let radius = &mut config.ui.corner_radius;
-                changed |= ui.slider(radius, 0.0..=10.0).step(1.0).w(148.0).changed();
-                ui.text(format_args!("{:.0} px", *radius))
                     .text_sm()
                     .mono()
                     .muted()
@@ -636,104 +722,22 @@ fn appearance(
             },
         );
     }
-    if show_motion {
-        let label = lang.pick("减少动画", "Reduce motion");
+    if show_radius {
         settings_row(
             ui,
-            label,
+            lang.pick("圆角", "Corner radius"),
             lang.pick(
-                "关闭界面里的过渡动画。",
-                "Turns off the transitions of the interface.",
+                "按钮、输入框、卡片与窗口面板的圆角大小，0 到 10 像素。",
+                "How round buttons, inputs, cards and window panes are, 0 to 10 px.",
             ),
             |ui| {
-                changed |= ui
-                    .switch(&mut config.ui.reduce_motion, "")
-                    .aria_label(label)
-                    .changed();
-            },
-        );
-    }
-    if show_glass {
-        let mac = cfg!(target_os = "macos");
-        let unsupported = lang.pick(
-            "当前平台不支持原生毛玻璃，侧栏使用实色背景。",
-            "Native glass is unavailable on this platform. The sidebar uses a solid fill.",
-        );
-        settings_row(
-            ui,
-            lang.pick("侧栏底色不透明度", "Sidebar tint opacity"),
-            if mac {
-                lang.pick(
-                    "0% 不加底色，100% 完全遮住背后的模糊。",
-                    "0% shows only the backdrop; 100% gives an opaque tint.",
-                )
-            } else {
-                unsupported
-            },
-            |ui| changed |= opacity_slider(ui, &mut config.ui.glass_opacity),
-        );
-        if mac {
-            settings_row(
-                ui,
-                lang.pick("侧栏背景模糊", "Sidebar backdrop blur"),
-                lang.pick(
-                    "选择 macOS 系统材质，模糊程度由系统控制。",
-                    "Choose a macOS material. The system controls its blur radius.",
-                ),
-                |ui| {
-                    let options = [
-                        (GlassMaterial::Off, lang.pick("关闭", "Off")),
-                        (
-                            GlassMaterial::Sidebar,
-                            lang.pick("系统侧边栏", "System sidebar"),
-                        ),
-                        (
-                            GlassMaterial::UnderWindowBackground,
-                            lang.pick("窗口底层（默认）", "Under window (default)"),
-                        ),
-                    ];
-                    changed |= ui
-                        .select(&mut config.ui.glass_material, &options)
-                        .w(172.0)
-                        .changed();
-                },
-            );
-        }
-    }
-    if show_status_opacity {
-        settings_row(
-            ui,
-            lang.pick("底部状态栏不透明度", "Status bar opacity"),
-            if cfg!(target_os = "macos") {
-                lang.pick(
-                    "只调整底部背景。0% 透明，100% 不透明。",
-                    "Changes only the status bar background. 0% clear, 100% opaque.",
-                )
-            } else {
-                lang.pick(
-                    "当前平台使用不透明的窗口背景。",
-                    "This platform uses an opaque window background.",
-                )
-            },
-            |ui| changed |= opacity_slider(ui, &mut config.ui.status_bar_opacity),
-        );
-    }
-    if show_gap {
-        settings_row(
-            ui,
-            lang.pick("块间距", "Block spacing"),
-            lang.pick(
-                "面板与区块之间的留白。",
-                "Whitespace between panels and blocks.",
-            ),
-            |ui| {
-                let gap = &mut config.ui.block_gap;
-                changed |= ui.slider(gap, 0.0..=32.0).step(1.0).w(148.0).changed();
-                ui.text(format_args!("{:.0} px", *gap))
+                let radius = &mut config.ui.corner_radius;
+                changed |= ui.slider(radius, 0.0..=10.0).step(1.0).w(148.0).changed();
+                ui.text(format_args!("{:.0} px", *radius))
                     .text_sm()
                     .mono()
                     .muted()
-                    .w(40.0);
+                    .w(44.0);
             },
         );
     }
@@ -756,15 +760,63 @@ fn appearance(
             },
         );
     }
+    if show_gap {
+        settings_row(
+            ui,
+            lang.pick("块间距", "Block spacing"),
+            lang.pick(
+                "页面内卡片与区块之间的留白。",
+                "Whitespace between cards and blocks within a page.",
+            ),
+            |ui| {
+                let gap = &mut config.ui.block_gap;
+                changed |= ui.slider(gap, 0.0..=32.0).step(1.0).w(148.0).changed();
+                ui.text(format_args!("{:.0} px", *gap))
+                    .text_sm()
+                    .mono()
+                    .muted()
+                    .w(40.0);
+            },
+        );
+    }
     (true, changed)
 }
 
-fn opacity_slider(ui: &mut Ui<'_>, opacity: &mut f64) -> bool {
+fn appearance_motion(
+    ui: &mut Ui<'_>,
+    config: &mut AppConfig,
+    lang: Lang,
+    query: &str,
+) -> (bool, bool) {
+    if !matches_query(query, &["减少动画", "Reduce motion", "动画", "Motion"]) {
+        return (false, false);
+    }
+    settings_heading(ui, lang.pick("动画", "Motion"));
+    let mut changed = false;
+    let label = lang.pick("减少动画", "Reduce motion");
+    settings_row(
+        ui,
+        label,
+        lang.pick(
+            "关闭界面里的过渡动画。",
+            "Turns off the transitions of the interface.",
+        ),
+        |ui| {
+            changed |= ui
+                .switch(&mut config.ui.reduce_motion, "")
+                .aria_label(label)
+                .changed();
+        },
+    );
+    (true, changed)
+}
+
+fn opacity_slider(ui: &mut Ui<'_>, opacity: &mut f64, enabled: bool) -> bool {
     let changed = ui
         .slider(opacity, 0.0..=1.0)
         .step(0.01)
         .w(148.0)
-        .disabled(!cfg!(target_os = "macos"))
+        .disabled(!enabled)
         .changed();
     ui.text(format_args!("{:.0}%", *opacity * 100.0))
         .text_sm()
